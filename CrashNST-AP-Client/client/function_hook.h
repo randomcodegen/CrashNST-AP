@@ -2,8 +2,13 @@
 #include <cstdint>
 #include <initializer_list>
 #include <vector>
+#include <stdexcept>
 namespace ingame
 {
+    struct FunctionHookNotReady : std::runtime_error
+    {
+        using std::runtime_error::runtime_error;
+    };
     // pinned prefixes end on instruction boundaries and contain no relative operands.
     struct FunctionHook
     {

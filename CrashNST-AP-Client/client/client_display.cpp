@@ -1,6 +1,7 @@
 #include "client_runtime.h"
 #include "ap_console.h"
 #include "game_runtime.h"
+#include "function_hook.h"
 #include <algorithm>
 #include <iostream>
 #include "crate_catalogue.h"
@@ -40,6 +41,22 @@ void ClientRuntime::update_bridge(AP_ConnectionStatus status)
                 ingame::configure_movement(seed->movement_styles);
             }
             cloud->tick(status == AP_ConnectionStatus::Authenticated);
+            startup_hook_error.clear();
+        }
+        catch (const ingame::FunctionHookNotReady &error)
+        {
+            if (standalone::save_ready())
+            {
+                session_error = error.what();
+                session_failed = true;
+            }
+            else
+            {
+                // the connection can finish before startup functions become readable. keep the save gate closed.
+                if (startup_hook_error != error.what())
+                    print_console("NST startup: waiting for verified game functions. Retrying automatically.", false);
+                startup_hook_error = error.what();
+            }
         }
         catch (const std::exception &error)
         {

@@ -44,11 +44,12 @@ namespace ingame
             // prefixes must end on instruction boundaries and be safe to replay at another address
             std::vector<unsigned char> actual(before.size());
             SIZE_T got = 0;
-            if (before.size() < 14 ||
-                !ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void *>(base() + rva), actual.data(),
+            if (before.size() < 14)
+                throw std::runtime_error("Game function hook prefix is too short");
+            if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void *>(base() + rva), actual.data(),
                                    actual.size(), &got) ||
                 got != actual.size() || actual != before)
-                throw std::runtime_error("Game function differs from the verified build");
+                throw FunctionHookNotReady("Game function differs from the verified build");
             auto trampoline = before;
             // calling original replays the displaced prologue, then resumes after the overwritten bytes
             const auto resume = jump(base() + rva + before.size(), 14);

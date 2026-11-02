@@ -783,7 +783,8 @@ namespace
 
     // the secret teleporter fades through 74e7c0 -> 146a80, which otherwise falls back to saved progression.
     std::vector<unsigned char> secret_fade_stub(std::uintptr_t state, std::uintptr_t manager, std::uintptr_t current_zone,
-                                                std::uintptr_t int_getter, std::uintptr_t original, std::uintptr_t string_create, std::uintptr_t string_free)
+                                                std::uintptr_t int_getter, std::uintptr_t original, std::uintptr_t string_create, std::uintptr_t string_free,
+                                                std::uintptr_t int_setter = 0)
     {
         std::vector<unsigned char> c;
         const auto emit = [&](std::initializer_list<unsigned char> bytes)
@@ -810,6 +811,29 @@ namespace
         fallback.push_back(branch(0x85));
         emit({0x48, 0x8b, 0x4e, 112, 0x48, 0x85, 0xc9});
         fallback.push_back(branch(0x84));
+        if (int_setter)
+        {
+            // normal completion fades directly to loadmap, bypassing the reload/return dispatcher
+            emit({0x48, 0x8b, 0x46, 48, 0x48, 0x39, 0x46, 8});
+            const auto not_c3 = branch(0x85);
+            emit({0x8b, 0x96, 208, 0, 0, 0, 0x83, 0xfa, 7});
+            const auto hang = branch(0x84);
+            emit({0x83, 0xfa, 9});
+            const auto not_c3_selector = branch(0x85);
+            bind(hang, c.size());
+            emit({0x48, 0x3b, 0xbc, 0xd6, 0x28, 0x0c, 0, 0}); // target at +3120+(selector-1)*8
+            fallback.push_back(branch(0x85));
+            emit({0x48, 0x3b, 0x84, 0xd6, 0x78, 0x0c, 0, 0}); // matching native hub at +3200+(selector-1)*8
+            fallback.push_back(branch(0x85));
+            emit({0x89, 0x54, 0x24, 32, 0x48, 0xb8}); imm(int_getter);
+            emit({0xff, 0xd0, 0x8b, 0x54, 0x24, 32, 0x3b, 0xc2});
+            fallback.push_back(branch(0x84));
+            emit({0x48, 0x8b, 0x4e, 112, 0x48, 0xb8}); imm(int_setter);
+            emit({0xff, 0xd0, 0xe9, 0, 0, 0, 0});
+            fallback.push_back(c.size() - 4);
+            bind(not_c3, c.size());
+            bind(not_c3_selector, c.size());
+        }
         emit({0x48, 0xb8});
         imm(int_getter);
         emit({0xff, 0xd0, 0xff, 0xc8, 0x83, 0xf8, 4});
@@ -1011,9 +1035,11 @@ LevelRouting::LevelRouting(DWORD pid, const std::map<std::string, std::string> &
             }
         if (!remote_)
             throw std::runtime_error("Cannot allocate entrance-routing dispatcher");
-        if (read<std::array<unsigned char, 6>>(process_, base_ + 0x4e4710) != std::array<unsigned char, 6>{{0x40, 0x53, 0x48, 0x83, 0xec, 0x40}})
-            throw std::runtime_error("Game secret-selector getter differs from the verified build");
-        auto code = routing_stub(state(), base_ + 0x1a5b690, base_ + 0x753d80, base_ + 0x75ffe0, base_ + 0x13d0fb0, base_ + 0x502ed0, base_ + 0x4e4710);
+        const auto secret_setter = base_ + 0x502ed0;
+        if (read<std::array<unsigned char, 6>>(process_, base_ + 0x4e4710) != std::array<unsigned char, 6>{{0x40, 0x53, 0x48, 0x83, 0xec, 0x40}} ||
+            read<std::array<unsigned char, 5>>(process_, secret_setter) != std::array<unsigned char, 5>{{0xe9, 0x2b, 0xf3, 0xff, 0xff}})
+            throw std::runtime_error("Game secret-selector methods differ from the verified build");
+        auto code = routing_stub(state(), base_ + 0x1a5b690, base_ + 0x753d80, base_ + 0x75ffe0, base_ + 0x13d0fb0, secret_setter, base_ + 0x4e4710);
         if (code.size() > 1024)
             throw std::runtime_error("Entrance routing code exceeds its reserved region");
         // INT3 padding fixes the entry offsets of subsequent adapters and traps unintended execution between them
@@ -1035,7 +1061,7 @@ LevelRouting::LevelRouting(DWORD pid, const std::map<std::string, std::string> &
             throw std::runtime_error("Quit routing overlaps secret-fade code");
         code.resize(2560, 0xcc);
         const auto fade = secret_fade_stub(state(), base_ + 0x1a5b690, base_ + 0x753d80, base_ + 0x4e4710,
-                                           base_ + 0x146a80, base_ + 0xdce380, base_ + 0xe6bbf0);
+                                           base_ + 0x146a80, base_ + 0xdce380, base_ + 0xe6bbf0, secret_setter);
         code.insert(code.end(), fade.begin(), fade.end());
         if (code.size() > 3072)
             throw std::runtime_error("Secret-fade routing overlaps campaign-start code");

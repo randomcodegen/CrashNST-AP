@@ -88,6 +88,7 @@ namespace ingame
         using namespace engine_memory;
         FunctionHook hub_bool_hook, hub_int_hook, hub_gate_query_hook, c2_secret_entry_hook, c2_boss_portal_hook;
         std::atomic<unsigned> hub_areas{0x7fff};
+        std::atomic<unsigned> gem_menu{0};
         struct SecretReturn
         {
             Address script = 0, owner = 0, gate = 0, meta = 0;
@@ -157,6 +158,38 @@ namespace ingame
             const auto instance = value<Address>(context);
             const auto meta = value<Address>(instance + 56);
             const auto inputs = value<Address>(args + 16);
+            const auto gui_meta = value<Address>(instance + 32);
+            const auto gems = gem_menu.load(std::memory_order_relaxed);
+            if ((gems & (1u << 18)) && typed(instance, 0x1623970) && typed(gui_meta, 0x1745d78) &&
+                string(value<Address>(gui_meta + 16)) == "Scripts.Graph.Crash_Pause_Gem_Element" &&
+                value<Address>(inputs) == gui_meta - 12708 + 10468 &&
+                value<Address>(inputs + 8) == gui_meta - 12708 + 10772 && outputs == gui_meta - 12708 + 10948 &&
+                typed(gui_meta - 12708 + 10468, 0x17477d0) && typed(gui_meta - 12708 + 10772, 0x1749960) &&
+                value<Address>(gui_meta - 12708 + 10468 + 24) == gui_meta - 12708 + 10500 &&
+                value<Address>(gui_meta - 12708 + 10772 + 24) == gui_meta - 12708 + 10804)
+            {
+                Address zone = 0;
+                reinterpret_cast<void (*)(Address, Address, Address *)>(base() + 0xca0930)(context, value<Address>(inputs), &zone);
+                const auto reward = reinterpret_cast<unsigned (*)(Address, Address, unsigned)>(base() + 0xc9d5b0)(context, value<Address>(inputs + 8), 0);
+                const auto key = typed(zone, 0x13d0fb0) ? level_key(string(value<Address>(zone + 16))) : std::string{};
+                reinterpret_cast<void (*)(Address)>(base() + 0xdf0e10)(zone);
+                const auto spec = collectible_spec(key.c_str());
+                // the pause icons must show AP owned items. pickup queries also count earned checks to hide repeat pickups.
+                if (spec && key[1] != '1')
+                    for (unsigned i = 0; i < 2; ++i)
+                        if ((reward & 0xfc) && reward == spec->masks[i])
+                            for (unsigned color = 0; color < 6; ++color)
+                                if (spec->items[i] == gem_item_id(key[1] - '0', color))
+                                {
+                                    const auto branches = list(outputs, 2);
+                                    if (branches.size() == 2)
+                                    {
+                                        const bool owned = gems & (1u << ((key[1] - '1') * 6 + color));
+                                        reinterpret_cast<void (*)(Address, Address)>(base() + 0xcb6db0)(context, branches[owned ? 0 : 1]);
+                                        return;
+                                    }
+                                }
+            }
             if (typed(instance, 0x13bbbd0) && typed(meta, 0x1745d78) &&
                 string(value<Address>(meta + 16)) == "Scripts.Graph.L300_Hub_C3_Hub_ElectricGate" &&
                 value<Address>(inputs) == meta - 23764 + 20316 &&
@@ -1710,6 +1743,15 @@ namespace ingame
         ui_audio_hook.attach(0x307ee0, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x55, 0x57, 0x41, 0x56},
                              reinterpret_cast<Address>(load_ui_audio));
     }
+    void configure_gem_menu(const GemOwnership &owned, bool ready)
+    {
+        unsigned mask = ready ? 1u << 18 : 0;
+        for (unsigned game = 0; game < 3; ++game)
+            for (unsigned color = 0; color < 6; ++color)
+                if (owned[game][color])
+                    mask |= 1u << (game * 6 + color);
+        gem_menu.store(mask, std::memory_order_relaxed);
+    }
     void configure_hub_access(const std::array<unsigned, 3> &areas)
     {
         if ((areas[0] & ~7u) || (areas[1] & ~31u) || (areas[2] & ~31u))
@@ -1726,7 +1768,10 @@ namespace ingame
                                      0x48, 0x85, 0xc0, 0x74, 0x09, 0x0f, 0xb7, 0x40, 0x18, 0x42, 0x8b, 0x04,
                                      0x00, 0xc3, 0x33, 0xc0, 0xc3}, reinterpret_cast<Address>(hub_int_field));
         if (!hub_gate_query_hook.installed &&
-            !code_matches(0xcb6db0, std::array<unsigned char, 10>{0x48, 0x85, 0xd2, 0x74, 0x36, 0x48, 0x89, 0x5c, 0x24, 8}))
+            (!code_matches(0xcb6db0, std::array<unsigned char, 10>{0x48, 0x85, 0xd2, 0x74, 0x36, 0x48, 0x89, 0x5c, 0x24, 8}) ||
+             !code_matches(0xca0930, std::array<unsigned char, 24>{0x4c, 0x8b, 0xca, 0x48, 0x85, 0xd2, 0x74, 0x10, 0x48, 0x8b, 0x02, 0x48, 0x8b, 0xd1, 0x49, 0x8b, 0xc9, 0x48, 0xff, 0xa0, 0x30, 0x01, 0, 0}) ||
+             !code_matches(0xc9d5b0, std::array<unsigned char, 24>{0x4c, 0x8b, 0xca, 0x48, 0x85, 0xd2, 0x74, 0x10, 0x48, 0x8b, 0x02, 0x48, 0x8b, 0xd1, 0x49, 0x8b, 0xc9, 0x48, 0xff, 0xa0, 0x30, 0x01, 0, 0}) ||
+             !code_matches(0xdf0e10, std::array<unsigned char, 10>{0x48, 0x85, 0xc9, 0x0f, 0x85, 0x87, 0xcf, 0xfe, 0xff, 0xc3})))
             throw std::runtime_error("Hub graph dispatcher differs from the verified build");
         hub_gate_query_hook.attach(0x831da0, {0x48, 0x89, 0x5c, 0x24, 8, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
                                             0x48, 0x83, 0xec, 0x20}, reinterpret_cast<Address>(hub_gate_query));

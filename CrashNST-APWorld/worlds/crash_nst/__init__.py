@@ -31,6 +31,8 @@ from .data import (
     TOKEN,
     validate_victory_goal,
     SECRET_SOURCES,
+    SECRET_CHECKS,
+    SECRET_CRATE_EVENTS,
     ALTERNATE_SOURCES,
     EVENT_IDS,
     check_routes,
@@ -675,6 +677,54 @@ class CrashWorld(World):
                     )
                 )
                 region.locations.append(clear)
+
+    def extend_hint_information(self, hint_data):
+        entrances = {
+            destination: source for source, destination in self.level_placements.items()
+        }
+
+        def entrance_text(key):
+            source = SECRET_SOURCES.get(key, key)
+            physical = BY_KEY[entrances[source]]
+            area = ("Island", "Floor", "Hub Section")[physical.campaign - 1]
+            area = f"{area} {hub_area(physical.key)}"
+            if (
+                physical.campaign == 3
+                and physical.key.startswith("L")
+                and int(physical.key[2:]) > 25
+            ):
+                area = "outside hub section gates"
+            text = f"{physical.name} entrance ({area})"
+            if source != key:
+                text += f" -> {BY_KEY[source].title} secret exit -> {BY_KEY[key].title}"
+            return text
+
+        events = [
+            (level, event, address)
+            for level in self.active_levels
+            for event, _, address in checks(level)
+        ]
+        events.extend(
+            (BY_KEY[crate["level"]], crate_event(crate), crate["id"])
+            for crate in self.active_crates
+        )
+        hints = hint_data.setdefault(self.player, {})
+        for level, event, address in events:
+            if address not in self.active_checks:
+                continue
+            if level.key in ("L307", "L319") and event == "extra_gem":
+                text = f"{level.name} secret entrance (Crash 3 - Secret Warp Room)"
+            elif (
+                (level.key, event) in SECRET_CHECKS
+                or (level.key, event) in SECRET_CRATE_EVENTS
+            ):
+                source = ALTERNATE_SOURCES[level.key]
+                text = f"{entrance_text(source)} -> {BY_KEY[source].title} secret exit -> {level.title}"
+            else:
+                text = entrance_text(level.key)
+                if level.key == "L319" and event == "gem":
+                    text += "; also use Future Frenzy secret entrance (Crash 3 - Secret Warp Room)"
+            hints[address] = text
 
     def create_items(self):
         if self.tracker_slot is not None:

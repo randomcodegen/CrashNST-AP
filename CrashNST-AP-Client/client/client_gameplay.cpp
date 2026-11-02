@@ -1,4 +1,5 @@
 #include "client_runtime.h"
+#include "game_runtime.h"
 #include <algorithm>
 #include <iostream>
 using save_probe::level_key;
@@ -168,6 +169,7 @@ void ClientRuntime::update_ownership(ClientTick &tick)
         desired_gems = gem_ownership(received, campaigns);
         desired_abilities = ability_ownership(received, campaigns);
     }
+    ingame::configure_gem_menu(desired_gems, tick.room_ready);
     const auto attach_abilities = [&](const GemDiscovery &found) {
         if (!found.power_meta ||
             (ability_access && ability_access->meta() == found.power_meta &&

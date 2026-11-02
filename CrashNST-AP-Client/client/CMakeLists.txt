@@ -19,6 +19,23 @@ set(NST_RUNTIME_SOURCES ap_client.cpp client_connection.cpp client_display.cpp c
 # Compile APCpp into standalone DLL
 file(READ "${APCPP_SOURCE_DIR}/Archipelago.cpp" NST_APCPP_SOURCE)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${APCPP_SOURCE_DIR}/Archipelago.cpp")
+# APCpp reconstructs hints without the server's entrance_name parts
+set(NST_HINT_END [=[messageQueue.push_back(msg);
+            } else if (printType == "Countdown") {]=])
+string(FIND "${NST_APCPP_SOURCE}" "${NST_HINT_END}" NST_HINT_OFFSET)
+if(NST_HINT_OFFSET EQUAL -1)
+    message(FATAL_ERROR "APCpp hint formatter differs from the supported revision")
+endif()
+string(REPLACE "${NST_HINT_END}" [=[if (root[i]["data"].isArray()) {
+                    for (const auto& part : root[i]["data"]) {
+                        if (part.isObject() && part["type"] == "entrance_name" && part["text"].isString() && !part["text"].asString().empty())
+                            msg->messageParts.insert(msg->messageParts.end() - 1, {" via " + part["text"].asString()});
+                    }
+                }
+                msg->text = messagePartsToPlainText(msg->messageParts);
+                messageQueue.push_back(msg);
+            } else if (printType == "Countdown") {]=]
+    NST_APCPP_SOURCE "${NST_APCPP_SOURCE}")
 # close frames carry their reason in closeInfo, not the connection-error structure
 set(NST_DISCONNECT_REASON "packet[0][\"reason\"] = msg->errorInfo.reason;")
 string(FIND "${NST_APCPP_SOURCE}" "${NST_DISCONNECT_REASON}" NST_DISCONNECT_OFFSET)

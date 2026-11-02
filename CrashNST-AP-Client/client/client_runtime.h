@@ -66,7 +66,7 @@ class ClientRuntime
     Session session;
     std::optional<SeedConfig> seed;
     std::unique_ptr<CloudSaves> cloud;
-    std::string observed_seed, session_error;
+    std::string observed_seed, session_error, startup_hook_error;
     bool server_matches_session = false, session_failed = false;
     std::string session_profile = server + '\n' + slot;
 
