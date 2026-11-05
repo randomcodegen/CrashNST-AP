@@ -8,7 +8,7 @@ root = Path(__file__).resolve().parents[1]
 world = root / "worlds" / "crash_nst"
 output = root / "dist" / "crash_nst.apworld"
 manifest = json.loads((world / "archipelago.json").read_text(encoding="utf-8"))
-manifest.update(version=7, compatible_version=7)
+manifest.update(version=8, compatible_version=8)
 
 output.parent.mkdir(exist_ok=True)
 with ZipFile(output, "w", ZIP_DEFLATED, compresslevel=9) as archive:
