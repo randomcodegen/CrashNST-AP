@@ -86,7 +86,7 @@ class CrashWorld(World):
     item_name_to_id = ITEMS
     location_name_to_id = LOCATIONS
     ut_can_gen_without_yaml = True
-    required_client_version = (1, 0, 9)
+    required_client_version = (1, 1, 0)
 
     def create_item(self, name):
         classification = (
