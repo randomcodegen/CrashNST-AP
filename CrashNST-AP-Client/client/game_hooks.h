@@ -11,6 +11,8 @@
 struct C2LiftProbe;
 void patch_relative_call(HANDLE process, DWORD pid, std::uintptr_t site,
                        const std::array<unsigned char, 5> &expected, const std::array<unsigned char, 5> &replacement);
+enum class EndingRoute { Vanilla, Normal, Secret };
+bool set_ending_route(HANDLE process, std::uintptr_t base, std::uintptr_t meta, unsigned campaign, EndingRoute route);
 inline constexpr std::array<std::pair<const char *, const char *>, 4> secret_stages{{{"L226", "L215"}, {"L227", "L216"}, {"L331", "L314"}, {"L332", "L311"}}};
 // vanilla SecretPortal_ID order: alternate sections, then the two dedicated secret stages.
 inline constexpr std::array<std::pair<const char *, const char *>, 5> c2_secret_entrances{{
@@ -18,7 +20,8 @@ inline constexpr std::array<std::pair<const char *, const char *>, 5> c2_secret_
 class LevelRouting
 {
 public:
-    LevelRouting(DWORD pid, const std::map<std::string, std::string> &placements);
+    LevelRouting(DWORD pid, const std::map<std::string, std::string> &placements,
+                 std::uintptr_t prepare_character = 0);
     ~LevelRouting();
     void detach();
     std::uintptr_t state() const { return remote_ + 4096; }
@@ -29,11 +32,14 @@ public:
     void secrets(const std::set<std::string> &allowed);
     std::string last_entrance() const;
     void resume_entrances(const std::map<char, std::string> &entrances);
+    void set_c2_secret_outro(bool enabled);
 
 private:
     HANDLE process_ = nullptr;
     DWORD pid_ = 0;
     std::uintptr_t base_ = 0, remote_ = 0, variable_ = 0;
+    std::uintptr_t c2_secret_outro_ = 0;
+    bool c2_secret_outro_enabled_ = false;
     std::vector<ZoneRecord> zones_;
     std::map<std::string, std::uintptr_t> entrances_;
     std::array<std::array<unsigned char, 5>, 8> calls_{};
@@ -196,8 +202,9 @@ private:
 class GemRefreshAccess
 {
 public:
+    GemRefreshAccess(DWORD pid, std::uintptr_t addon_tick);
     GemRefreshAccess(DWORD pid, const GemDiscovery &found, std::vector<GemRouteProbe> jobs,
-                     const GemOwnership &owned, std::uintptr_t addon_tick = 0);
+                     const GemOwnership &owned, std::uintptr_t addon_tick, const GemRefreshAccess &game_tick);
     ~GemRefreshAccess();
     GemRefreshAccess(const GemRefreshAccess &) = delete;
     GemRefreshAccess &operator=(const GemRefreshAccess &) = delete;
@@ -209,13 +216,16 @@ public:
     void detach();
 
 private:
+    GemRefreshAccess(DWORD pid, const GemDiscovery *found, const std::vector<GemRouteProbe> &jobs,
+                     const GemOwnership &owned, std::uintptr_t addon_tick,
+                     const std::array<unsigned char, 5> &previous_call);
     HANDLE process_ = nullptr;
     DWORD pid_ = 0;
     GemRefreshProbe before_;
     GemOwnership owned_{};
     std::uintptr_t remote_ = 0;
     std::uint64_t request_ = 0;
-    std::array<unsigned char, 5> call_{};
+    std::array<unsigned char, 5> previous_call_{}, call_{};
     std::vector<unsigned char> code_;
     bool installed_ = false;
 };

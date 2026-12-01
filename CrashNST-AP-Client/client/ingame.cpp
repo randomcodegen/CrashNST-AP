@@ -3,6 +3,7 @@
 #include "console.h"
 #include "game_font.h"
 #include "game_memory.h"
+#include "label_layout.h"
 #include <d3d11.h>
 #include <dxgi1_5.h>
 #include <d3dcompiler.h>
@@ -51,6 +52,7 @@ namespace
     ConsoleInput input;
     std::string tab_prefix;
     std::vector<std::string> history;
+    bool reveal_server = false;
     unsigned history_index = 0, tab_index = 0, scroll = 0;
     bool tab_active = false;
     bool entrance_panel = false;
@@ -343,7 +345,10 @@ namespace
     {
         console_open = !console_open.load();
         if (!console_open)
+        {
             entrance_panel = false;
+            reveal_server = false;
+        }
         if (console_open)
         {
             popups.clear();
@@ -433,8 +438,6 @@ namespace
             command("/quit");
             return 0;
         }
-        if (message == WM_KILLFOCUS && console_open && !startup_mode)
-            toggle_console();
         // F10 is a system key. Consume releases and repeats too, so Windows is stopped here from entering menu mode
         if (wp == VK_F10 && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN || message == WM_KEYUP || message == WM_SYSKEYUP))
         {
@@ -462,6 +465,7 @@ namespace
                         toggle_console();
                     entrance_panel = true;
                     entrance_scroll = 0;
+                    reveal_server = false;
                 }
                 return 0;
             }
@@ -528,8 +532,11 @@ namespace
                 }
                 if (wp == VK_RETURN)
                 {
-                    if (input.text == "/clear")
+                    if (input.text == "/status server")
+                        reveal_server = true;
+                    else if (input.text == "/clear")
                     {
+                        reveal_server = false;
                         if (bridge_lock())
                         {
                             clear_console_lines(*shared);
@@ -540,8 +547,10 @@ namespace
                     }
                     else
                     {
+                        if (input.text == "/privacy on" || input.text == "/privacy off")
+                            reveal_server = false;
                         command(input.text);
-                        if (!input.text.empty() && !secret_input(input.text))
+                        if (!input.text.empty() && !secret_input(input.text) && !server_input(input.text))
                         {
                             history.push_back(input.text);
                             if (history.size() > 100)
@@ -846,7 +855,8 @@ namespace
                     const auto &source = found->second;
                     const float scale = 20 / crash_font->line_height;
                     const float gw = source.width * scale, gh = source.height * scale;
-                    // the HUD uses one 20px font size
+                    // the atlas stores 20px font glyphs
+                    // compact panels scale their draw quads
                     if (gw <= cell && gh <= cell)
                     {
                         for (unsigned yy = 0; yy < std::ceil(gh); ++yy)
@@ -910,7 +920,7 @@ namespace
             const auto a = vertex(x + ox, y + oy, 0.00024f, 0.00024f, color), b = vertex(xx + ox, yy + oy, 0.00024f, 0.00024f, color), c = vertex(xx - ox, yy - oy, 0.00024f, 0.00024f, color), d = vertex(x - ox, y - oy, 0.00024f, 0.00024f, color);
             draw.insert(draw.end(), {a, b, c, a, c, d});
         }
-        float text(float x, float y, const std::string &value, unsigned color, float limit = 0)
+        float text(float x, float y, const std::string &value, unsigned color, float limit = 0, float scale = 1)
         {
             const auto origin = x;
             for (const auto c : wide(value))
@@ -918,17 +928,17 @@ namespace
                 if (c == L'\n')
                 {
                     x = origin;
-                    y += 22;
+                    y += 22 * scale;
                     continue;
                 }
                 const auto g = glyph(c);
-                if (limit && x + g.width > limit)
+                if (limit && x + g.width * scale > limit)
                 {
                     x = origin;
-                    y += 22;
+                    y += 22 * scale;
                 }
-                quad(x + g.x, y + g.y, cell, cell, color, g.u, g.v, static_cast<float>(cell) / atlas_size, static_cast<float>(cell) / atlas_size);
-                x += g.width;
+                quad(x + g.x * scale, y + g.y * scale, cell * scale, cell * scale, color, g.u, g.v, static_cast<float>(cell) / atlas_size, static_cast<float>(cell) / atlas_size);
+                x += g.width * scale;
             }
             return x;
         }
@@ -1178,23 +1188,37 @@ namespace
         {
             if (scene.camera_active)
             {
+                const auto campaign = hub_campaign(scene.zone);
+                const bool show_hub_labels = campaign && scene.player_active &&
+                                             snapshot->hub_label_distances[campaign - 1] && !pause_menu_visible();
+                const auto pathways = campaign == 3 && snapshot->hub_label_distances[2]
+                                          ? c3_pathway_labels(scene) : std::nullopt;
                 float goal_y = 16;
-                if (const auto campaign = hub_campaign(scene.zone))
-                {
-                    const std::string counts = snapshot->campaign_counts[campaign - 1];
-                    if (!counts.empty())
-                    {
-                        const float width = r.text_width(counts) + 16, x = std::max(4.0f, r.width - width - 16);
-                        r.quad(x, 16, width, 26, 0xbb181818);
-                        r.text(x + 8, 18, counts, 0xff20d8ff);
-                        goal_y = 48;
-                    }
-                }
-                if (!main_menu(scene.zone) && snapshot->goal_counts[0])
-                {
-                    const float width = r.text_width(snapshot->goal_counts) + 16, x = std::max(4.0f, r.width - width - 16);
+                const auto draw_counts = [&](const std::string &counts) {
+                    if (counts.empty())
+                        return;
+                    const float width = r.text_width(counts) + 16, x = std::max(4.0f, r.width - width - 16);
                     r.quad(x, goal_y, width, 26, 0xbb181818);
-                    r.text(x + 8, goal_y + 2, snapshot->goal_counts, 0xff20d8ff);
+                    r.text(x + 8, goal_y + 2, counts, 0xff20d8ff);
+                    goal_y += 32;
+                };
+                if (campaign)
+                {
+                    draw_counts(snapshot->campaign_counts[campaign - 1]);
+                    if (const auto area = current_hub_area(campaign, scene); area && (!pathways || area >= secret_warp_room))
+                        draw_counts(snapshot->area_counts[campaign - 1][area - 1]);
+                }
+                if (!main_menu(scene.zone))
+                {
+                    const std::string goal = snapshot->goal_counts;
+                    for (std::size_t start = 0; start < goal.size();)
+                    {
+                        const auto end = goal.find('\n', start);
+                        draw_counts(goal.substr(start, end == std::string::npos ? end : end - start));
+                        if (end == std::string::npos)
+                            break;
+                        start = end + 1;
+                    }
                 }
                 for (const auto &box : live_boxes(*snapshot, scene.zone))
                 {
@@ -1216,7 +1240,10 @@ namespace
                 if (const auto current = level(key))
                 {
                     const float extra = current->collectible_counts[0] ? 22 : 0;
-                    r.quad(16, 16, 550, 70 + extra, 0xbb181818);
+                    const auto panel_width = std::min<float>(r.width - 32,
+                        std::max({550.0f, r.text_width(current->title) + 12,
+                                  r.text_width(current->counts) + 12, r.text_width(current->collectible_counts) + 12}));
+                    r.quad(16, 16, panel_width, 70 + extra, 0xbb181818);
                     r.text(22, 20, current->title, 0xffeeeeee);
                     r.text(22, 42, current->counts, 0xff20d8ff);
                     if (extra)
@@ -1226,42 +1253,97 @@ namespace
                                                                                                                                  : "Crashsanity: vanilla controls (style not applied)",
                                0xffeeeeee);
                 }
+                const float hub_scale = snapshot->hub_label_scale / 100.0f;
                 std::vector<std::array<float, 4>> labels;
-                const auto campaign = ingame::hub_campaign(scene.zone);
-                for (unsigned i = 0; i < snapshot->entrance_count; ++i)
+                struct ButtonPanel
+                {
+                    ButtonPanelAnchor anchor;
+                    std::array<std::string, 4> lines;
+                };
+                std::vector<ButtonPanel> button_panels;
+                const auto draw_label = [&](const std::array<float, 3> &position, const char *title,
+                                            const char *counts, const char *collectibles, const Level *compact = nullptr,
+                                            bool visible = true, unsigned group = 0) {
+                    float center = 0, y = 0;
+                    if (!project(scene.view_projection, position, center, y, r.width, r.height))
+                        return;
+                    if (!counts[0] && (center < 0 || center > r.width))
+                        return;
+                    if (campaign == 3 && compact)
+                    {
+                        if (center < 0 || center > r.width)
+                            return;
+                        ButtonPanel panel{{center, y, 0, group, visible}, {button_panel_title(title), compact->compact_counts[0],
+                                                         compact->compact_counts[1], compact->compact_counts[2]}};
+                        for (const auto &line : panel.lines)
+                            panel.anchor.text_width = std::max(panel.anchor.text_width, r.text_width(line));
+                        button_panels.push_back(std::move(panel));
+                        return;
+                    }
+                    y += 12;
+                    const float base_height = collectibles[0] ? 68 : counts[0] ? 46 : 26;
+                    const float base_width = std::max({r.text_width(title), r.text_width(counts), r.text_width(collectibles)}) + 12;
+                    if (r.width <= 8 || r.height <= 8)
+                        return;
+                    const float scale = std::min({hub_scale, (r.width - 8) / base_width, (r.height - 8) / base_height});
+                    const float label_width = base_width * scale, label_height = base_height * scale;
+                    const float x = std::clamp(center - label_width / 2, 4.0f, std::max(4.0f, r.width - label_width - 4));
+                    if (campaign != 3)
+                    {
+                        for (const auto &previous : labels)
+                            if (std::abs(previous[0] - center) < (previous[3] + label_width) / 2 &&
+                                y < previous[1] + previous[2] + 2 && y + label_height > previous[1] - 2)
+                                y = previous[1] + previous[2] + 2;
+                        labels.push_back({center, y, label_height, label_width});
+                        if (y < 0 || y + label_height > r.height)
+                            return;
+                    }
+                    r.quad(x, y, label_width, label_height, 0xbb181818);
+                    const float text_x = x + 6 * scale;
+                    r.text(text_x, y + (counts[0] ? 0 : 2 * scale), title, 0xff20d8ff, 0, scale);
+                    if (counts[0])
+                        r.text(text_x, y + 22 * scale, counts, 0xff20d8ff, 0, scale);
+                    if (collectibles[0])
+                        r.text(text_x, y + 44 * scale, collectibles, 0xff20d8ff, 0, scale);
+                };
+                if (show_hub_labels && pathways)
+                    for (unsigned i = 0; i < pathways->size(); ++i)
+                        if (const auto *counts = snapshot->area_counts[2][i]; counts[0])
+                            draw_label((*pathways)[i], counts, "", "");
+                if (show_hub_labels && campaign == 3)
+                    for (const auto &anchor : c3_lift_labels(scene))
+                        if (const auto *counts = snapshot->area_counts[2][anchor.area - 1]; counts[0])
+                            draw_label(anchor.position, counts, "", "");
+                const unsigned entrance_count = show_hub_labels ? snapshot->entrance_count : 0;
+                for (unsigned i = 0; i < entrance_count; ++i)
                 {
                     const auto &anchor = snapshot->entrances[i];
                     auto hub = std::string(anchor.hub);
                     hub[0] = 'l';
                     if (scene.zone.rfind("crash" + hub.substr(1, 1) + "/" + hub + "_", 0) != 0)
                         continue;
-                    if (!campaign || !scene.player_active || !entrance_label_visible(scene.player_position, anchor.position, snapshot->hub_label_distances[campaign - 1]))
+                    const bool visible = entrance_label_visible(scene.player_position, anchor.position,
+                                                                 snapshot->hub_label_distances[campaign - 1]);
+                    if (campaign != 3 && !visible)
                         continue;
-                    const auto target = level(anchor.destination);
-                    if (!target)
-                        continue;
-                    float x = 0, y = 0;
-                    if (!project(scene.view_projection, {anchor.position[0], anchor.position[1], anchor.position[2]}, x, y, r.width, r.height))
-                        continue;
-                    const float center = x;
-                    y += 12;
-                    const bool extra = target->collectible_counts[0];
-                    const float label_height = extra ? 68 : 46;
-                    const float label_width = std::min<float>(std::max({r.text_width(target->title), r.text_width(target->counts), r.text_width(target->collectible_counts)}) + 12, 480);
-                    for (const auto &previous : labels)
-                        if (std::abs(previous[0] - center) < (previous[3] + label_width) / 2 &&
-                            y < previous[1] + previous[2] + 2 && y + label_height > previous[1] - 2)
-                            y = previous[1] + previous[2] + 2;
-                    labels.push_back({center, y, label_height, label_width});
-                    x = std::clamp(center - label_width / 2, 4.0f, std::max(4.0f, r.width - label_width - 4));
-                    if (y < 0 || y + label_height > r.height)
-                        continue;
-                    r.quad(x, y, label_width, label_height, 0xbb181818);
-                    r.text(x + 6, y, target->title, 0xff20d8ff);
-                    r.text(x + 6, y + 22, target->counts, 0xff20d8ff);
-                    if (extra)
-                        r.text(x + 6, y + 44, target->collectible_counts, 0xff20d8ff);
+                    if (const auto target = level(anchor.destination))
+                        draw_label({anchor.position[0], anchor.position[1], anchor.position[2]},
+                                   target->title, target->counts, target->collectible_counts, target,
+                                   visible, button_panel_group(anchor.source));
                 }
+                std::vector<ButtonPanelAnchor> button_anchors;
+                for (const auto &panel : button_panels)
+                    button_anchors.push_back(panel.anchor);
+                const auto placements = anchored_button_panels(button_anchors, r.width, r.height, hub_scale);
+                for (unsigned i = 0; i < button_panels.size(); ++i)
+                    if (const auto &placement = placements[i])
+                    {
+                        const auto &bounds = placement->bounds;
+                        r.quad(bounds.x, bounds.y, bounds.width, bounds.height, 0xbb181818);
+                        for (unsigned line = 0; line < button_panels[i].lines.size(); ++line)
+                            r.text(bounds.x + 4, bounds.y + 2 + line * (20 * placement->text_scale + 2),
+                                   button_panels[i].lines[line], 0xff20d8ff, 0, placement->text_scale);
+                    }
             }
         }
         const auto now = GetTickCount64();
@@ -1273,10 +1355,20 @@ namespace
             r.text(24, 46, "1/2/3 or Tab: campaign | Up/Down, PgUp/PgDn: scroll", 0xffdddddd);
             const auto rows = entrance_list(*snapshot, entrance_campaign);
             r.text(24, 76, "Crash " + std::to_string(entrance_campaign) + " hub: " + std::to_string(rows.size()) + " unlocked entrances", 0xff20d8ff);
+            float y = 104;
+            for (const auto &inventory : snapshot->campaign_inventory[entrance_campaign - 1])
+                if (inventory[0])
+                {
+                    Line line;
+                    line.count = 1;
+                    copy(line.spans[0].text, inventory);
+                    line.spans[0].color = 0xffdddddd;
+                    y += r.rich_line(24, y, line, r.width - 30, true, height - 20) + 4;
+                }
+            y += 8;
             if (rows.empty())
-                r.text(24, 108, snapshot->level_count ? "No unlocked entrances in this hub." : "Connect to a seed to load entrance access.", 0xffdddddd);
+                r.text(24, y, snapshot->level_count ? "No unlocked entrances in this hub." : "Connect to a seed to load entrance access.", 0xffdddddd);
             entrance_scroll = std::min(entrance_scroll, rows.empty() ? 0u : static_cast<unsigned>(rows.size() - 1));
-            float y = 108;
             for (unsigned i = entrance_scroll; i < rows.size(); ++i)
             {
                 Line line;
@@ -1294,7 +1386,7 @@ namespace
             const float console_height = std::min<float>(r.height - 24, 550);
             r.quad(12, 12, r.width - 24, console_height, 0xee141414);
             r.text(24, 20, "Archipelago | F1/Esc: close | Tab: complete | Up/Down: history | PgUp/PgDn: scroll", 0xff20d8ff);
-            r.text(24, 44, snapshot->binding, 0xffdddddd);
+            r.text(24, 44, connection_header(*snapshot, reveal_server), 0xffdddddd);
             const unsigned end = snapshot->line_count > scroll ? snapshot->line_count - scroll : 0;
             unsigned start = end;
             float used = 0;
@@ -1310,8 +1402,10 @@ namespace
             for (unsigned i = start; i < end; ++i)
                 y += r.rich_line(24, y, console_line(*snapshot, i), r.width - 30, true, console_height - 26);
             y = console_height - 30;
-            const bool secret = secret_input(input.text);
-            const auto prompt = secret ? "[password input hidden]" : input.text;
+            const bool hidden_server = snapshot->privacy && server_input(input.text);
+            const bool secret = hidden_server || secret_input(input.text);
+            const auto prompt = hidden_server ? input.text.substr(0, input.text.find(' ') + 1) + "[hidden]"
+                                             : secret ? "[password input hidden]" : input.text;
             const auto cursor_x = 24 + r.text_width("> " + (secret ? prompt : input.text.substr(0, input.cursor)));
             if (!secret && input.cursor != input.anchor)
             {
@@ -1500,6 +1594,7 @@ namespace
         active = false;
         console_open = false;
         std::lock_guard<std::recursive_mutex> guard(render_mutex);
+        reveal_server = false;
         // the DLL and mapping remain resident for late calls. only owned hooks restore
         bool handover = false;
         if (startup_mode && bridge_lock(1000))
@@ -1694,6 +1789,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI NST_Start(void *startup)
         startup_mode = startup != nullptr;
         startup_check = startup == reinterpret_cast<void *>(2);
         input.set("");
+        reveal_server = false;
         scroll = 0;
         tab_active = false;
         popups.clear();

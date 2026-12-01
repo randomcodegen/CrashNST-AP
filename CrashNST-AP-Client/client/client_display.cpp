@@ -2,6 +2,7 @@
 #include "ap_console.h"
 #include "game_runtime.h"
 #include "function_hook.h"
+#include "native_characters.h"
 #include <algorithm>
 #include <iostream>
 #include "crate_catalogue.h"
@@ -33,6 +34,9 @@ void ClientRuntime::update_bridge(AP_ConnectionStatus status)
                         if (hub_area_unlocked(*seed, items, game, area))
                             areas[game - 1] |= 1u << (area - 1);
                 ingame::configure_hub_access(areas);
+                ingame::configure_characters(seed->starting_character,
+                    !seed->shuffle_characters || has_character(Character::crash, seed->starting_character, items),
+                    !seed->shuffle_characters || has_character(Character::coco, seed->starting_character, items));
             }
             if (seed && cloud->ready() && !cloud->game_pid())
             {
@@ -76,6 +80,7 @@ void ClientRuntime::update_bridge(AP_ConnectionStatus status)
         {
             box_markers = std::make_unique<BoxMarkers>(pid, !standalone::save_ready(), box_marker_mode);
             box_markers->hub_distance(hub_label_distances);
+            box_markers->hub_scale(hub_label_scale);
             box_markers->tint_opacity(tint_opacity);
             names_loaded = false;
             gem_refresh.reset();
@@ -127,9 +132,7 @@ void ClientRuntime::update_bridge(AP_ConnectionStatus status)
         if (box_markers)
             box_markers->feed(line, popups_ready);
     }
-    if (messages_drained && status == AP_ConnectionStatus::Authenticated && receipt_history_ready && !session_failed &&
-        cloud && cloud->ready() && AP_GetDataPackageStatus() == AP_DataPackageSyncStatus::Synced)
-        popups_ready = true;
+    enable_live_notifications(status, messages_drained);
     if (box_markers)
     {
         if (box_markers->startup())
@@ -142,13 +145,14 @@ void ClientRuntime::update_bridge(AP_ConnectionStatus status)
                           false);
             render_announced = true;
         }
-        box_markers->connection((status == AP_ConnectionStatus::Authenticated       ? "Connected"
-                                 : status == AP_ConnectionStatus::ConnectionRefused ? "Connection refused"
-                                                                                    : "Disconnected / connecting") +
-                                std::string(" | ") + server + " | " + slot);
+        box_markers->connection(connection_status(status),
+                                "Server: " + server + (staged_server == server ? "" : " | Pending: " + staged_server),
+                                privacy);
         if (box_markers->startup() && status == AP_ConnectionStatus::ConnectionRefused && status != previous)
-            print_console("Connection refused: " + AP_GetConnectionError() +
-                          ". Check /slot and /password, then /connect.");
+        {
+            std::cout << "Connection refused: " << AP_GetConnectionError() << std::endl;
+            print_console("Connection refused. Check /slot and /password, then /connect.");
+        }
         if (!names_loaded && AP_GetDataPackageStatus() == AP_DataPackageSyncStatus::Synced)
             try
             {
@@ -156,7 +160,7 @@ void ClientRuntime::update_bridge(AP_ConnectionStatus status)
                 if (session.ready())
                 {
                     names.second.clear();
-                    for (const auto &id : session.slot_data()["checks"].getMemberNames())
+                    for (const auto &id : session.checks().getMemberNames())
                         names.second.push_back(AP_GetLocationName(std::stoll(id)));
                 }
                 box_markers->completion(names.first, names.second);
@@ -175,29 +179,7 @@ void ClientRuntime::update_bridge(AP_ConnectionStatus status)
 void ClientRuntime::update_display(ClientTick &tick)
 {
     if (tick.room_ready && box_markers)
-    {
-        std::set<std::int64_t> earned;
-        for (const auto &observed : box_markers->collectible_observations())
-        {
-            const auto spec = ingame::collectible_spec(observed.key);
-            if (!spec || !tick.levels.count(spec->key))
-                continue;
-            for (unsigned i = 0; i < 4; ++i)
-                if (spec->items[i] && (observed.mask & spec->masks[i]))
-                {
-                    const auto id = ingame::collectible_location(*spec, i);
-                    const auto found = tick.checks.find({spec->key, ingame::collectible_events[i]});
-                    if (found != tick.checks.end() && found->second == id)
-                    {
-                        earned.insert(id);
-                    }
-                    else if (session.slot_data()["local_reward_sources"].isMember(std::to_string(id)))
-                        session.observe_collectible(id);
-                }
-        }
-        for (auto id : session.queue(earned))
-            std::cout << "AP collectible check earned: " << id << '\n';
-    }
+        queue_collectible_checks(tick, box_markers->collectible_observations());
     std::string gameplay_state;
     if (!session.ready())
         gameplay_state = "Gameplay waiting: AP session is not authenticated yet.";
@@ -253,6 +235,7 @@ void ClientRuntime::update_display(ClientTick &tick)
             if (!level_locked(*seed, tick.items, std::string(destination) + "-alternate", tick.cleared))
                 unlocked.insert("S" + std::string(destination).substr(1));
         box_markers->progress(progress, tick.placements, unlocked);
+        box_markers->inventory(ingame::campaign_inventory(ingame::owned_items(tick.items)));
     }
     if (tick.room_ready && box_markers)
     {
@@ -277,7 +260,7 @@ void ClientRuntime::update_display(ClientTick &tick)
         auto collectible_checked = tick.checked;
         collectible_checked.insert(pending.begin(), pending.end());
         const auto awards = box_markers->collectibles(ingame::collectible_configuration(
-            session.slot_data(), tick.levels, tick.items, local_collected, collectible_checked));
+            session.slot_data(), session.checks(), tick.levels, tick.items, local_collected, collectible_checked));
         if (awards != last_collectible_awards)
         {
             last_collectible_awards = awards;
@@ -301,6 +284,7 @@ void ClientRuntime::update_display(ClientTick &tick)
         box_markers->update({});
         box_markers->configure({}, false);
         box_markers->collectibles({});
+        box_markers->inventory({});
         box_markers->message(gameplay_state);
     }
 }

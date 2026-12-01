@@ -213,7 +213,7 @@ std::vector<CrateBreak> CrateEvents::drain()
     std::vector<CrateBreak> result;
     for (; consumed_ < header[0]; ++consumed_)
     {
-        // Record: sequ num at +0, position at +16, crate name at +32 and zone name at +128
+        // Record: sequence +0, position +16, crate name +32, zone +128.
         const auto address = queue_ + 4096 + (consumed_ & 1023) * 256;
         const auto record = read<std::array<unsigned char, 256>>(process_, address);
         std::uint64_t ticket = 0;
@@ -442,6 +442,7 @@ namespace
     constexpr std::array<unsigned char, 5> original_jump_call{{0xe8, 0xf1, 0x60, 0x03, 0}};
     constexpr std::array<unsigned char, 5> original_ability_refresh_call{{0xe8, 0x59, 0x02, 0x32, 0}};
     constexpr std::array<unsigned, 5> ability_query_items{{0, 1, 3, 4, 5}};
+    constexpr unsigned char c2_armed_outro = 216, c2_cortex_zone = 224, c2_normal_outro = 232;
 
     std::vector<unsigned char> routing_stub(std::uintptr_t state, std::uintptr_t manager, std::uintptr_t current_zone,
                                             std::uintptr_t loader, std::uintptr_t zone_vtable, std::uintptr_t setter = 0,
@@ -479,6 +480,18 @@ namespace
         imm(current_zone);
         emit({0xff, 0xd0, 0x48, 0x8b, 0xf8, 0x48, 0x85, 0xff});
         done.push_back(branch(0x84));
+        // the boss graph calls the map loader with its resolved target
+        // swap only B205's normal outro
+        emit({0x49, 0x3b, 0xbc, 0x24, c2_cortex_zone, 0, 0, 0});
+        const auto other_source = branch(0x85);
+        emit({0x49, 0x3b, 0x9c, 0x24, c2_normal_outro, 0, 0, 0});
+        const auto other_target = branch(0x85);
+        emit({0x49, 0x8b, 0x84, 0x24, c2_armed_outro, 0, 0, 0, 0x48, 0x85, 0xc0});
+        const auto outro_off = branch(0x84);
+        emit({0x48, 0x8b, 0xd8});
+        done.push_back(jump());
+        for (const auto branch_offset : {other_source, other_target, outro_off})
+            bind(branch_offset, c.size());
         emit({0x48, 0x3b, 0xdf});
         const auto restart = branch(0x84); // restart/checkpoint retains its destination
         // native secret selectors distinguish the three fixed alternate sections from shuffled hub portals
@@ -869,7 +882,8 @@ namespace
 
     // campaign menu loads restore the remembered physical entrance in the selected campaign's hub
     std::vector<unsigned char> campaign_start_stub(std::uintptr_t state, std::uintptr_t getter,
-                                                   std::uintptr_t zone_vtable, std::uintptr_t int_getter = 0)
+                                                   std::uintptr_t zone_vtable, std::uintptr_t int_getter,
+                                                   std::uintptr_t prepare_character)
     {
         std::vector<unsigned char> c;
         const auto emit = [&](std::initializer_list<unsigned char> bytes)
@@ -947,6 +961,12 @@ namespace
         for (auto at : no_resume)
             bind(at, c.size());
         emit({0xff, 0x83, 136, 0, 0, 0}); // Acknowledgement counts actual redirects, not attachment.
+        if (prepare_character)
+        {
+            emit({0x48, 0x89, 0x44, 0x24, 32, 0x48, 0x8b, 0xc8, 0x48, 0xb8});
+            imm(prepare_character);
+            emit({0xff, 0xd0, 0x48, 0x8b, 0x44, 0x24, 32});
+        }
         for (auto at : done)
         {
             const auto delta = static_cast<std::int32_t>(c.size() - at - 4);
@@ -963,7 +983,8 @@ void patch_relative_call(HANDLE process, DWORD pid, std::uintptr_t site,
 {
     patch_ability_call(process, pid, site, expected, replacement);
 }
-LevelRouting::LevelRouting(DWORD pid, const std::map<std::string, std::string> &placements) : pid_(pid)
+LevelRouting::LevelRouting(DWORD pid, const std::map<std::string, std::string> &placements,
+                           std::uintptr_t prepare_character) : pid_(pid)
 {
     process_ = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
     if (!process_)
@@ -971,7 +992,7 @@ LevelRouting::LevelRouting(DWORD pid, const std::map<std::string, std::string> &
     try
     {
         base_ = nst_module_base(process_);
-        zones_ = read_zone_registry(process_);
+        zones_ = read_zone_registry(process_, base_);
         const auto zone_for = [&](const std::string &key)
         {
             const ZoneRecord *found = nullptr;
@@ -1066,7 +1087,8 @@ LevelRouting::LevelRouting(DWORD pid, const std::map<std::string, std::string> &
         if (code.size() > 3072)
             throw std::runtime_error("Secret-fade routing overlaps campaign-start code");
         code.resize(3072, 0xcc);
-        const auto start = campaign_start_stub(state(), base_ + 0x520430, base_ + 0x13d0fb0, base_ + 0x4e4710);
+        const auto start = campaign_start_stub(state(), base_ + 0x520430, base_ + 0x13d0fb0,
+                                               base_ + 0x4e4710, prepare_character);
         code.insert(code.end(), start.begin(), start.end());
         if (code.size() > 4096)
             throw std::runtime_error("Entrance routing code exceeds its executable region");
@@ -1076,6 +1098,25 @@ LevelRouting::LevelRouting(DWORD pid, const std::map<std::string, std::string> &
         // +208 retains an active alternate selector.
         const auto put = [&](unsigned off, std::uintptr_t v)
         { std::memcpy(data.data() + off, &v, 8); };
+        if (placements.count("B205"))
+        {
+            std::array<std::uintptr_t, 2> outros{};
+            const std::array<const char *, 2> paths{c2_normal_outro_path, c2_secret_outro_path};
+            for (unsigned i = 0; i < paths.size(); ++i)
+                for (const auto &zone : zones_)
+                    if (zone.path == paths[i])
+                    {
+                        if (outros[i] && outros[i] != zone.address)
+                            throw std::runtime_error("Ambiguous Crash 2 outro zone");
+                        outros[i] = zone.address;
+                    }
+            if (outros[0] && outros[1])
+            {
+                put(c2_cortex_zone, zone_for("B205"));
+                put(c2_normal_outro, outros[0]);
+                c2_secret_outro_ = outros[1];
+            }
+        }
         unsigned count = 0;
         // each 24-byte placement at +256 stores source zone, destination zone and the physical entrance's hub.
         for (const auto &[source, destination] : placements)
@@ -1210,6 +1251,75 @@ void LevelRouting::detach()
         patch_ability_call(process_, pid_, base_ + rvas[i], calls_[i], original[i]);
         --installed_;
     }
+}
+
+void LevelRouting::set_c2_secret_outro(bool enabled)
+{
+    if (enabled == c2_secret_outro_enabled_)
+        return;
+    if (enabled && !c2_secret_outro_)
+        throw std::runtime_error("Crash 2 outro zone is unavailable");
+    write(process_, state() + c2_armed_outro, c2_secret_outro_enabled_ ? c2_secret_outro_ : std::uintptr_t{0},
+          enabled ? c2_secret_outro_ : std::uintptr_t{0});
+    c2_secret_outro_enabled_ = enabled;
+    if (enabled)
+        std::cout << "Crash 2 secret outro route ready (AP collectibles and all five secret exits).\n";
+}
+
+bool set_ending_route(HANDLE process, std::uintptr_t base, std::uintptr_t meta, unsigned campaign, EndingRoute route)
+{
+    std::uintptr_t type = 0;
+    SIZE_T count = 0;
+    if (!ReadProcessMemory(process, reinterpret_cast<void *>(meta), &type, sizeof(type), &count) ||
+        count != sizeof(type) || type != base + 0x1745d78)
+        return false;
+    const auto name = read<std::array<char, 128>>(process, read<std::uintptr_t>(process, meta + 16));
+    if (!std::memchr(name.data(), 0, name.size()))
+        return false;
+    const auto pointer = [&](auto at) { return read<std::uintptr_t>(process, at); };
+    if (campaign == 1 && std::strcmp(name.data(), c1_ending_graph) == 0)
+    {
+        if (route == EndingRoute::Secret)
+            return false;
+        // leave the normal exit's graph alone
+        // the secret trigger locks controls before starting its outro
+        const auto entry = meta - 1648, secret = meta - 1488;
+        if (pointer(entry) != base + 0x1746848 || pointer(entry + 16) != meta - 1568 ||
+            pointer(secret + 40) != meta - 1416)
+            throw std::runtime_error("Great Hall ending graph differs from the verified build");
+        const auto current = pointer(entry + 48);
+        if (current != secret && current != 0)
+            throw std::runtime_error("Great Hall secret exit has another override");
+        const auto desired = route == EndingRoute::Normal ? std::uintptr_t{0} : secret;
+        if (current != desired)
+            write(process, entry + 48, current, desired);
+        return true;
+    }
+    if (campaign != 3 || std::strcmp(name.data(), c3_ending_graph) != 0)
+        return false;
+    // cortex's percentage comparison sends >= to the secret outro and < to the normal outro
+    const auto comparison = meta + 17664, secret = meta + 17744, normal = meta + 18272;
+    const auto at_least = comparison + 40, below = comparison + 72;
+    if (pointer(comparison + 16) != meta + 17632 || pointer(comparison + 24) != meta + 4504 ||
+        pointer(normal) != base + 0x13bc390 ||
+        pointer(secret + 40) != meta + 17888 || pointer(meta + 17888) != base + 0x13bc390)
+        throw std::runtime_error("Crash 3 ending graph differs from the verified build");
+    const auto current_at_least = pointer(at_least), current_below = pointer(below);
+    const bool known_routes = (current_at_least == secret && current_below == normal) ||
+                              (current_at_least == normal && current_below == normal) ||
+                              (current_at_least == secret && current_below == secret);
+    if (!known_routes)
+        throw std::runtime_error("Crash 3 secret ending route has another override");
+    // restore the native split before switching between AP routes
+    if (route != EndingRoute::Normal && current_at_least != secret)
+        write(process, at_least, current_at_least, secret);
+    if (route != EndingRoute::Secret && current_below != normal)
+        write(process, below, current_below, normal);
+    if (route == EndingRoute::Normal && current_at_least != normal)
+        write(process, at_least, current_at_least, normal);
+    if (route == EndingRoute::Secret && current_below != secret)
+        write(process, below, current_below, secret);
+    return true;
 }
 
 bool LevelRouting::bind_secret(const std::array<unsigned char, 48> &handle)
@@ -1816,15 +1926,32 @@ namespace
     constexpr std::array<unsigned char, 5> original_gem_refresh_call{{0xe8, 0x12, 0x2d, 0x32, 0}};
 }
 
+GemRefreshAccess::GemRefreshAccess(DWORD pid, std::uintptr_t addon_tick)
+    : GemRefreshAccess(pid, nullptr, {}, {}, addon_tick, original_gem_refresh_call)
+{
+}
+
 GemRefreshAccess::GemRefreshAccess(DWORD pid, const GemDiscovery &found, std::vector<GemRouteProbe> jobs,
-                                   const GemOwnership &owned, std::uintptr_t addon_tick) : pid_(pid), owned_(owned)
+                                   const GemOwnership &owned, std::uintptr_t addon_tick,
+                                   const GemRefreshAccess &game_tick)
+    : GemRefreshAccess(pid, &found, jobs, owned, addon_tick, game_tick.call_)
+{
+}
+
+GemRefreshAccess::GemRefreshAccess(DWORD pid, const GemDiscovery *found, const std::vector<GemRouteProbe> &jobs,
+                                   const GemOwnership &owned, std::uintptr_t addon_tick,
+                                   const std::array<unsigned char, 5> &previous_call)
+    : pid_(pid), owned_(owned), previous_call_(previous_call)
 {
     process_ = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE, FALSE, pid);
     if (!process_)
         throw std::runtime_error("Cannot open NST for gem refresh");
     try
     {
-        before_ = probe_gem_refresh_at(process_, found);
+        if (found)
+            before_ = probe_gem_refresh_at(process_, *found, previous_call_);
+        else
+            before_.call = probe_game_tick_call(process_);
         const auto aligned = before_.call & ~std::uintptr_t(0xffff);
         for (std::uintptr_t d = 0x10000; !remote_ && d < 0x7fff0000; d += 0x10000)
         {
@@ -1863,17 +1990,21 @@ GemRefreshAccess::GemRefreshAccess(DWORD pid, const GemDiscovery &found, std::ve
         if (!VirtualProtectEx(process_, reinterpret_cast<void *>(remote_), 4096, PAGE_EXECUTE_READ, &old) ||
             !FlushInstructionCache(process_, reinterpret_cast<void *>(remote_), code_.size()))
             throw std::runtime_error("Cannot finalize gem-refresh machine code");
-        probe_gem_refresh_at(process_, found);
-        for (const auto &job : jobs)
-            probe_gem_route_at(process_, job.name, job.meta, job.dispatcher,
-                               probe_gem_templates_at(process_, found).data_accessor_vtable, job.effect_route ? job.dispatcher + 3072 : 0);
+        if (found)
+        {
+            probe_gem_refresh_at(process_, *found, previous_call_);
+            for (const auto &job : jobs)
+                probe_gem_route_at(process_, job.name, job.meta, job.dispatcher,
+                                   probe_gem_templates_at(process_, *found).data_accessor_vtable, job.effect_route ? job.dispatcher + 3072 : 0);
+        }
         call_ = ability_jump_call(before_.call, remote_);
         write(process_, remote_ + 4117, static_cast<unsigned char>(0), static_cast<unsigned char>(1));
         installed_ = true;
         try
         {
-            request();
-            patch_ability_call(process_, pid_, before_.call, original_gem_refresh_call, call_);
+            if (found)
+                request();
+            patch_ability_call(process_, pid_, before_.call, previous_call_, call_);
         }
         catch (...)
         {
@@ -1959,7 +2090,7 @@ void GemRefreshAccess::detach()
     if (!installed_)
         return;
     const auto current = read<std::array<unsigned char, 5>>(process_, before_.call);
-    if (current != call_ && current != original_gem_refresh_call)
+    if (current != call_ && current != previous_call_)
         throw std::runtime_error("Gem refresh call has an unknown override");
     try
     {
@@ -1973,9 +2104,9 @@ void GemRefreshAccess::detach()
     {
         std::cerr << "Gem refresh disable: " << error.what() << ".\n";
     }
-    // module restoration does not depend on the level's metadata/data allocations still existing
+    // a gem refresh detaches back to the AP tick, even if its script allocations disappeared
     if (current == call_)
-        patch_ability_call(process_, pid_, before_.call, call_, original_gem_refresh_call);
+        patch_ability_call(process_, pid_, before_.call, call_, previous_call_);
     installed_ = false;
 }
 

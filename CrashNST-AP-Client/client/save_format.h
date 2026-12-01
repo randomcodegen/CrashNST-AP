@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <bitset>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -24,10 +25,11 @@ namespace save_probe
     };
 
     using Zones = std::map<std::string, Zone>;
+    using C2SecretExits = std::bitset<5>;
     std::string level_key(const std::string &zone);
 
     std::vector<std::uint8_t> read_file(const std::filesystem::path &path);
-    Zones zones(const std::vector<std::uint8_t> &data);
+    Zones zones(const std::vector<std::uint8_t> &data, C2SecretExits *c2_exits = nullptr);
     std::map<char, std::string> recent_slots(const std::vector<std::uint8_t> &data);
     bool license_accepted(const std::vector<std::uint8_t> &data);
 

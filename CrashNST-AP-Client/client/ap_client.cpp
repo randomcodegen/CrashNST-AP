@@ -66,8 +66,9 @@ void ClientRuntime::log_status(ClientTick &tick)
     }
 }
 
-void ClientRuntime::wait_for_commands()
+void ClientRuntime::wait_for_commands(const ClientTick &tick)
 {
+    const auto ending_campaign = tick.room_ready && tick.seed_matches && seed ? seed->goals.ending_campaign : 0u;
     for (unsigned wait = 0; wait < 100 && running; ++wait)
     {
         if (!console_commands.empty())
@@ -81,6 +82,9 @@ void ClientRuntime::wait_for_commands()
                 break;
         }
         Sleep(10);
+        if (secret_ending_started(ending_campaign) ||
+            (tick.room_ready && ingame::level_clear_revision() != tick.live_clears.revision))
+            break;
         if (wait % 10 == 9)
         {
             // wake quicker during attachment and scene changes. keep steady-state updates at 1 frame
@@ -90,7 +94,9 @@ void ClientRuntime::wait_for_commands()
             if (zone_base)
                 try
                 {
-                    if (!(read_active_zone(GetCurrentProcess(), zone_base) == previous_zone))
+                    // record playback from this sample before a skip or zone change can remove it
+                    const auto zone = read_active_zone(GetCurrentProcess(), zone_base);
+                    if (record_secret_ending(tick, zone.secret_ending) || !(zone == previous_zone))
                         break;
                 }
                 catch (const std::exception &)
@@ -104,7 +110,25 @@ void ClientRuntime::wait_for_commands()
 
 void ClientRuntime::finish()
 {
+    ingame::level_clear_observations({}, false);
     crate_events.reset();
+    try
+    {
+        restore_secret_ending_watch();
+    }
+    catch (const std::exception &error)
+    {
+        std::cerr << "Secret ending observer restoration: " << error.what() << ". Restart NST.\n";
+    }
+    if (ending_route_meta)
+        try
+        {
+            set_ending_route(GetCurrentProcess(), zone_base, ending_route_meta, ending_route_campaign, EndingRoute::Vanilla);
+        }
+        catch (const std::exception &error)
+        {
+            std::cerr << "Secret ending restoration: " << error.what() << ". Restart NST.\n";
+        }
     if (box_markers)
         try
         {
@@ -154,6 +178,7 @@ void ClientRuntime::finish()
         }
         gem_refresh.reset();
     }
+    game_tick.reset();
     gem_access.clear();
     if (cloud && !session_failed)
     {
@@ -211,9 +236,28 @@ int ClientRuntime::run()
                         seed ? seed->levels : empty_levels,
                         seed ? seed->placements : empty_placements,
                         status == AP_ConnectionStatus::Authenticated};
+        log_status(tick);
         tick.cleared = session.pending();
+        if (session.ready())
+        {
+            auto owned = ingame::owned_items(tick.items);
+            const auto add = [&](std::int64_t item) {
+                if (owned.insert(item).second)
+                    tick.items.emplace_back(item, 0);
+            };
+            for (auto location : session.local_collectibles())
+                add(ingame::local_collectible_item(session.slot_data(), location));
+            for (auto location : tick.cleared)
+            {
+                const auto &reward = session.slot_data()["collectible_locations"][std::to_string(location)];
+                if (reward["mode"] == "vanilla" && reward["item"].isInt64())
+                    add(reward["item"].asInt64());
+            }
+        }
         tick.cleared.insert(tick.checked.begin(), tick.checked.end());
         update_routing(tick);
+        tick.live_clears = ingame::level_clear_observations(session.ready() ? session.storage_key() : std::string{},
+                                                           tick.room_ready);
         update_display(tick);
         update_saves(tick);
         update_zone(tick);
@@ -222,20 +266,28 @@ int ClientRuntime::run()
         update_c1(tick);
         update_c3_access(tick, hub);
         update_ownership(tick);
-        log_status(tick);
-        wait_for_commands();
+        wait_for_commands(tick);
         drain_crates(tick);
     }
     finish();
     return 0;
 }
 
-bool nst_verified_executable(const std::filesystem::path &path)
+bool nst_verify_executable(const std::filesystem::path &path, std::ostream &log)
 {
-    return path.is_absolute() && file_sha256(path) == expected_sha256;
+    const auto checksum = path.is_absolute() ? file_sha256(path) : std::nullopt;
+    if (!checksum)
+    {
+        log << "AP startup: NST executable SHA-256 unavailable. Could not verify the game executable." << std::endl;
+        return false;
+    }
+    const bool supported = *checksum == expected_sha256;
+    log << "AP startup: NST executable SHA-256 " << *checksum
+        << (supported ? " (supported build)." : " (unrecognized build).") << std::endl;
+    return supported;
 }
-int nst_client_main(std::string server, std::string slot)
+int nst_client_main(std::string server, std::string slot, std::string password, bool fresh_profile)
 {
-    ClientRuntime runtime(std::move(server), std::move(slot));
+    ClientRuntime runtime(std::move(server), std::move(slot), std::move(password), fresh_profile);
     return runtime.run();
 }

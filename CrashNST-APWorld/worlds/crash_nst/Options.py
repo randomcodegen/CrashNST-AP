@@ -35,6 +35,24 @@ class LevelAccessLocks(DefaultOnToggle):
     display_name = "Level Access Locks"
 
 
+class BossCrystalLocks(Toggle):
+    """Require 5 through 25 owned crystals from the boss's campaign for Crash 2 and Crash 3 bosses."""
+
+    display_name = "Boss Crystal Locks"
+
+
+class SecretRelicLocks(Toggle):
+    """Require 5 through 25 owned Crash 3 relics for the five original Secret Warp Room entrances."""
+
+    display_name = "Secret Warp Room Relic Locks"
+
+
+class KeyChecks(Toggle):
+    """Send a check for picking up the key in Sunset Vista / Jaws of Darkness."""
+
+    display_name = "Crash 1 Key Checks"
+
+
 class ActiveHubs(Choice):
     """Choose which games' hubs and bosses are used. Does not filter the level pool."""
 
@@ -85,6 +103,13 @@ class Goal(Choice):
 
     Token hunt replaces a percentage of filler items with AP Tokens.
     Collecting the required percentage of those tokens wins.
+
+    Secret ending goals require starting that campaign's secret ending cutscene.
+    Crash 1 requires 20 gems and The Great Hall's secret exit.
+    Crash 2 requires 25 crystals, 42 gems, beating Cortex, and all five secret exits.
+    Crash 3 requires 25 crystals, 44 gems, 30 relics of any grade, and beating Cortex.
+
+    Crash 2 and 3 require the complete original level pool, Crash 1 needs 20 Crash 1 levels with white gems.
     """
 
     display_name = "Goal"
@@ -94,6 +119,9 @@ class Goal(Choice):
     option_cortex_3 = 3
     option_level_clears = 4
     option_token_hunt = 5
+    option_secret_ending_1 = 6
+    option_secret_ending_2 = 7
+    option_secret_ending_3 = 8
     default = option_all_cortex
 
 
@@ -129,11 +157,14 @@ class CortexRequirements(OptionSet):
 
 
 class GoalCount(Range):
-    """Distinct regular levels to clear for the level-clears goal or Cortex requirement."""
+    """Number of distinct levels to clear, including secret stages and excluding bosses.
+
+    Applies to the Level Clears goal or when Level Clears is selected under Cortex Unlock Requirements.
+    """
 
     display_name = "Goal Count"
     range_start = 1
-    range_end = 1000
+    range_end = LevelCount.range_end
     default = 10
 
 
@@ -280,11 +311,33 @@ class LevelPool(OptionDict):
         level_pools(self.value)
 
 
+class StartingCharacter(Choice):
+    """Choose how the game selects your starting character.
+    Crash or Coco makes both available unless character shuffle is enabled."""
+
+    display_name = "Starting Character"
+    option_vanilla = 0
+    option_crash = 1
+    option_coco = 2
+    default = option_vanilla
+
+
+class ShuffleCharacters(Toggle):
+    """Start with one character and find the other as an Archipelago item.
+    Levels that require the missing character are locked.
+    Vanilla starts as Crash in this mode."""
+
+    display_name = "Shuffle Characters"
+
+
 @dataclass
 class CrashOptions(PerGameCommonOptions):
     active_hubs: ActiveHubs
     hub_area_locks: HubAreaLocks
     level_access_locks: LevelAccessLocks
+    boss_crystal_locks: BossCrystalLocks
+    secret_relic_locks: SecretRelicLocks
+    key_checks: KeyChecks
     goal: Goal
     require_all_bosses: RequireAllBosses
     cortex_requirements: CortexRequirements
@@ -294,6 +347,8 @@ class CrashOptions(PerGameCommonOptions):
     level_pool: LevelPool
     level_count: LevelCount
     starting_levels: StartingLevels
+    starting_character: StartingCharacter
+    shuffle_characters: ShuffleCharacters
     white_gem_checks: WhiteGemChecks
     colored_gem_checks: ColoredGemChecks
     crystal_checks: CrystalChecks

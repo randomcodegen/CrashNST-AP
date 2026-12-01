@@ -5,6 +5,7 @@
 #include "game_pickups.h"
 #include "game_memory.h"
 #include "crate_specs.h"
+#include "native_characters.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -87,8 +88,11 @@ namespace ingame
     {
         using namespace engine_memory;
         FunctionHook hub_bool_hook, hub_int_hook, hub_gate_query_hook, c2_secret_entry_hook, c2_boss_portal_hook;
+        FunctionHook gem_count_hook;
         std::atomic<unsigned> hub_areas{0x7fff};
         std::atomic<unsigned> gem_menu{0};
+        std::atomic<int> c1_gem_count{-1};
+        unsigned scene_campaign();
         struct SecretReturn
         {
             Address script = 0, owner = 0, gate = 0, meta = 0;
@@ -153,6 +157,44 @@ namespace ingame
             return reinterpret_cast<Address (*)(Address, Address)>(c2_secret_entry_hook.original)(node, context);
         }
 
+        void gem_count_query(Address context, Address args)
+        {
+            const auto count = c1_gem_count.load(std::memory_order_relaxed);
+            if (count >= 0)
+            {
+                const auto instance = value<Address>(context);
+                const auto output = value<Address>(value<Address>(args + 16));
+                bool use_ap_count = false;
+                if (typed(instance, 0x13bbbd0))
+                {
+                    const auto meta = value<Address>(instance + 56);
+                    if (output == meta + 3664 && typed(meta, 0x1745d78) &&
+                        string(value<Address>(meta + 16)) == c1_ending_platform_graph)
+                    {
+                        const auto world = value<Address>(base() + 0x1a64690);
+                        use_ap_count = level_key(string(value<Address>(world + 184))) == "L127";
+                    }
+                }
+                else if (typed(instance, 0x1623970))
+                {
+                    const auto meta = value<Address>(instance + 32);
+                    if ((output + 6072 == meta || output + 272 == meta) && typed(meta, 0x1745d78))
+                    {
+                        const auto name = string(value<Address>(meta + 16));
+                        use_ap_count = ((output + 6072 == meta && name == "Scripts.Graph.Crash_Pause_Menu_Root") ||
+                                        (output + 272 == meta && name == "Scripts.Graph.Crash_Pause_Display_Gem_Clear")) &&
+                                       scene_campaign() == 1;
+                    }
+                }
+                if (use_ap_count && typed(output, 0x1754fe0))
+                {
+                    reinterpret_cast<void (*)(Address, Address, int)>(base() + 0xcb7df0)(context, output, count);
+                    return;
+                }
+            }
+            reinterpret_cast<void (*)(Address, Address)>(gem_count_hook.original)(context, args);
+        }
+
         void hub_gate_query(Address context, Address args, Address outputs)
         {
             const auto instance = value<Address>(context);
@@ -175,7 +217,7 @@ namespace ingame
                 reinterpret_cast<void (*)(Address)>(base() + 0xdf0e10)(zone);
                 const auto spec = collectible_spec(key.c_str());
                 // the pause icons must show AP owned items. pickup queries also count earned checks to hide repeat pickups.
-                if (spec && key[1] != '1')
+                if (spec)
                     for (unsigned i = 0; i < 2; ++i)
                         if ((reward & 0xfc) && reward == spec->masks[i])
                             for (unsigned color = 0; color < 6; ++color)
@@ -691,16 +733,58 @@ namespace ingame
         }
     }
     bool campaign_menu_visible() { return campaign_menu_visible_at(value<Address>(base() + 0x1a8feb8)); }
+    bool pause_menu_visible()
+    {
+        const auto manager = value<Address>(base() + 0x1a8feb8);
+        if (!typed(manager, 0x1556d90))
+            return false;
+        for (unsigned i = 0; i < 5; ++i)
+        {
+            const auto context = value<Address>(manager + 48 + i * 8);
+            if (!typed(context, 0x161bb18) || value<unsigned char>(context + 209))
+                continue;
+            for (const auto project : list(value<Address>(context + 72), 64))
+            {
+                if (!typed(project, 0x161d3e8) || value<Address>(project + 144) != context)
+                    continue;
+                const auto flags = value<unsigned char>(project + 52);
+                if (!(flags & 0x20) || (flags & 0x10))
+                    continue;
+                const auto wrapper = value<Address>(project + 16);
+                if (!typed(wrapper, 0x161cf98) || (value<unsigned>(wrapper + 16) & 0x4800))
+                    continue;
+                const auto asset = resolve(value<Address>(wrapper + 64));
+                if (!typed(asset, 0x161be40))
+                    continue;
+                const auto root = value<Address>(asset + 32);
+                if (!typed(root, 0x161cf98) || value<Address>(root + 72) != wrapper ||
+                    value<Address>(root + 40) != project || (value<unsigned>(root + 16) & 0x4900) ||
+                    string(value<Address>(root + 48)) != "Root")
+                    continue;
+                // pause contains these effect placeholders in every campaign
+                for (const auto child : list(value<Address>(root + 80), 32))
+                    if (typed(child, 0x161cf98) && value<Address>(child + 72) == root)
+                    {
+                        const auto name = string(value<Address>(child + 48));
+                        if (name == "[Crash_Pause_Menu_Wood.vfx]" || name == "[Crash_Pause_Menu_Rock.vfx]" ||
+                            name == "[Crash_Pause_Menu_Metal.vfx]")
+                            return true;
+                    }
+            }
+        }
+        return false;
+    }
     SceneView scene()
     {
         // resolve the live camera through its system and metadata. validate the matrix field before reading +512.
         SceneView result;
         const auto world = value<Address>(base() + 0x1a64690);
         result.zone = string(value<Address>(world + 184));
+        const auto campaign = hub_campaign(result.zone);
         auto actor = player();
         static Address map_actor = 0;
         static std::uint64_t next_map_actor = 0;
-        if (hub_campaign(result.zone) == 1)
+        if (campaign == 1)
         {
             // C1 moves a separate overworld character. Hero_Crash stays near the map origin.
             if (GetTickCount64() >= next_map_actor)
@@ -719,6 +803,8 @@ namespace ingame
                             string(value<Address>(map_actor + 128)) == "CrashHub" &&
                             (value<unsigned>(map_actor + 56) & 0x100)
                         ? map_actor : 0;
+            if (actor)
+                result.c1_island = c1_hub_island(value<Address>(base() + 0x1ac1dd8));
         }
         else
         {
@@ -728,7 +814,6 @@ namespace ingame
         static Address coco_actor = 0;
         static unsigned coco_campaign = 0;
         static std::uint64_t next_coco_actor = 0;
-        const auto campaign = hub_campaign(result.zone);
         if (!actor && (campaign == 2 || campaign == 3))
         {
             // switching to hub Coco transfers ownership but leaves the player's Hero handle pointing at Crash
@@ -1743,7 +1828,7 @@ namespace ingame
         ui_audio_hook.attach(0x307ee0, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x55, 0x57, 0x41, 0x56},
                              reinterpret_cast<Address>(load_ui_audio));
     }
-    void configure_gem_menu(const GemOwnership &owned, bool ready)
+    void configure_gem_menu(const GemOwnership &owned, bool ready, int crash1_count)
     {
         unsigned mask = ready ? 1u << 18 : 0;
         for (unsigned game = 0; game < 3; ++game)
@@ -1751,6 +1836,7 @@ namespace ingame
                 if (owned[game][color])
                     mask |= 1u << (game * 6 + color);
         gem_menu.store(mask, std::memory_order_relaxed);
+        c1_gem_count.store(ready ? crash1_count : -1, std::memory_order_relaxed);
     }
     void configure_hub_access(const std::array<unsigned, 3> &areas)
     {
@@ -1775,6 +1861,12 @@ namespace ingame
             throw std::runtime_error("Hub graph dispatcher differs from the verified build");
         hub_gate_query_hook.attach(0x831da0, {0x48, 0x89, 0x5c, 0x24, 8, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
                                             0x48, 0x83, 0xec, 0x20}, reinterpret_cast<Address>(hub_gate_query));
+        if (!gem_count_hook.installed &&
+            !code_matches(0xcb7df0, std::array<unsigned char, 20>{0x48, 0x8b, 0xc2, 0x48, 0x85, 0xd2, 0x74, 0x0b,
+                                                               0x48, 0x8b, 0xd1, 0x48, 0x8b, 0xc8, 0xe9, 0x9d, 1, 0, 0, 0xc3}))
+            throw std::runtime_error("Gem count setter differs from the verified build");
+        gem_count_hook.attach(0x8304a0, {0x48, 0x89, 0x5c, 0x24, 8, 0x57, 0x48, 0x83, 0xec, 0x20,
+                                       0x48, 0x8b, 0xda, 0x48, 0x8b, 0xf9}, reinterpret_cast<Address>(gem_count_query));
         if (!c2_secret_entry_hook.installed &&
             !code_matches(0xcb3a60, std::array<unsigned char, 13>{0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x49, 0x10,
                                                                0x48, 0x85, 0xc9, 0x74, 0x2c}))
@@ -1841,6 +1933,7 @@ namespace ingame
     }
     void update_gameplay(Shared &state)
     {
+        update_character_unlocks(c2_boss_portal_hook.installed ? c2_boss_portal_hook.original : base() + 0x767da0);
         const auto marker_world = value<Address>(base() + 0x1a64690);
         update_c2_secret_returns(hub_campaign(string(value<Address>(marker_world + 184))));
         update_c3_buttons(state, string(value<Address>(marker_world + 184)));

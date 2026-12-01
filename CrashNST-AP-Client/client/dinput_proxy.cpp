@@ -1,9 +1,14 @@
+#ifndef WINVER
+#define WINVER 0x0602
+#endif
 #include <windows.h>
 #include <unknwn.h>
+#include <cfgmgr32.h>
 #include <filesystem>
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include "dinput_poll_hook.h"
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
@@ -16,6 +21,68 @@ namespace
     INIT_ONCE system_once = INIT_ONCE_STATIC_INIT;
     volatile LONG status = 0;
     FARPROC functions[6]{};
+    std::uintptr_t game_base = 0, game_end = 0;
+    DirectInputEnumeration device_enumeration;
+
+    HRESULT STDMETHODCALLTYPE scan_devices(IDirectInput8A *input, DWORD type, LPDIENUMDEVICESCALLBACKA callback,
+                                            void *context, DWORD flags)
+    {
+        return input->EnumDevices(type, callback, context, flags);
+    }
+
+    HRESULT STDMETHODCALLTYPE enum_devices(IDirectInput8A *input, DWORD type, LPDIENUMDEVICESCALLBACKA callback,
+                                            void *context, DWORD flags)
+    {
+        return device_enumeration.enumerate(scan_devices, input, type, callback, context, flags);
+    }
+
+    DWORD CALLBACK input_changed(HCMNOTIFICATION, void *, CM_NOTIFY_ACTION, CM_NOTIFY_EVENT_DATA *, DWORD)
+    {
+        device_enumeration.invalidate();
+        return ERROR_SUCCESS;
+    }
+
+    bool watch_input_changes()
+    {
+        // use the normal path if notifications are unavailable
+        // timer-driven scans can interrupt input
+        static const bool watching = [] {
+            const auto config_manager = LoadLibraryExW(L"cfgmgr32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (!config_manager)
+                return false;
+            const auto subscribe = reinterpret_cast<decltype(&CM_Register_Notification)>(
+                GetProcAddress(config_manager, "CM_Register_Notification"));
+            CM_NOTIFY_FILTER filter{};
+            filter.cbSize = sizeof(filter);
+            filter.Flags = CM_NOTIFY_FILTER_FLAG_ALL_INTERFACE_CLASSES;
+            filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
+            HCMNOTIFICATION notification = nullptr;
+            // keep the notification alive with the pinned proxy for the duration of the game
+            if (subscribe && subscribe(&filter, nullptr, input_changed, &notification) == CR_SUCCESS)
+                return true;
+            FreeLibrary(config_manager);
+            return false;
+        }();
+        return watching;
+    }
+
+    void hook_device_enumeration()
+    {
+        // arm the game's controller poll while its DirectInput object is being created
+        // fresh scans still dispatch through the object's current vtable, including any Special K detour
+        static const bool installed = [] {
+            HMODULE pinned = nullptr;
+            const bool ready = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                reinterpret_cast<const wchar_t *>(&enum_devices), &pinned) && watch_input_changes() &&
+                redirect_controller_poll(reinterpret_cast<void *>(game_base + nst_controller_poll_rva), enum_devices);
+            OutputDebugStringA(ready ? "Crash NST AP: controller enumeration cache active.\n"
+                                     : "Crash NST AP: controller enumeration uses native polling.\n");
+            return ready;
+        }();
+        if (installed)
+            device_enumeration.invalidate(); // the engine can recreate its DirectInput object at the same address
+    }
+
     using Environment = char *(__cdecl *)(const char *);
     Environment original_environment = nullptr;
     void **environment_slot = nullptr;
@@ -214,7 +281,12 @@ extern "C" HRESULT WINAPI DirectInput8Create(HINSTANCE instance, DWORD version, 
             *result = nullptr;
         return E_FAIL;
     }
-    return call(instance, version, iid, result, outer);
+    const auto created = call(instance, version, iid, result, outer);
+    if (SUCCEEDED(created) && result && *result && !outer && version == DIRECTINPUT_VERSION &&
+        game_end - game_base >= nst_directinput_object_rva + sizeof(*result) &&
+        reinterpret_cast<std::uintptr_t>(result) == game_base + nst_directinput_object_rva && IsEqualIID(iid, IID_IDirectInput8A))
+        hook_device_enumeration();
+    return created;
 }
 extern "C" HRESULT WINAPI DllCanUnloadNow()
 {
@@ -242,9 +314,9 @@ extern "C" HRESULT WINAPI DllUnregisterServer()
     const auto call = reinterpret_cast<HRESULT(WINAPI *)()>(original(4));
     return call ? call() : E_FAIL;
 }
-extern "C" const void *WINAPI GetdfDIJoystick()
+extern "C" LPCDIDATAFORMAT WINAPI GetdfDIJoystick()
 {
-    const auto call = reinterpret_cast<const void *(WINAPI *)()>(original(5));
+    const auto call = reinterpret_cast<LPCDIDATAFORMAT(WINAPI *)()>(original(5));
     return call ? call() : nullptr;
 }
 extern "C" DWORD WINAPI NST_ProxyStatus() { return static_cast<DWORD>(InterlockedCompareExchange(&status, 0, 0)); }
@@ -267,6 +339,8 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void *)
         {
             const auto base = reinterpret_cast<unsigned char *>(GetModuleHandleW(nullptr));
             const auto pe = reinterpret_cast<IMAGE_NT_HEADERS64 *>(base + reinterpret_cast<IMAGE_DOS_HEADER *>(base)->e_lfanew);
+            game_base = reinterpret_cast<std::uintptr_t>(base);
+            game_end = game_base + pe->OptionalHeader.SizeOfImage;
             if (pe->OptionalHeader.SizeOfImage >= 0xe6d9a0 && !install_save_gate())
                 return FALSE;
         }

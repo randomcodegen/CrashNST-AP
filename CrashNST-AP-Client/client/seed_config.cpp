@@ -15,7 +15,7 @@ std::int64_t access_item_id(const std::string &level)
 static std::set<std::string> parse_selected_levels(const Json::Value &root)
 {
     std::set<std::string> parsed;
-    if (!root.isArray() || root.empty() || root.size() > 101 || Json::FastWriter().write(root).size() > 4096)
+    if (!root.isArray() || root.empty() || root.size() > 102 || Json::FastWriter().write(root).size() > 4096)
         throw std::runtime_error("invalid selected_levels slot data");
     for (const auto &value : root)
         if (!value.isString() || !access_item_id(value.asString()) || !parsed.insert(value.asString()).second)
@@ -33,15 +33,11 @@ static std::map<std::string, std::string> parse_placements(int mode, const Json:
         Json::FastWriter().write(placements).size() > 8192)
         throw std::runtime_error("Invalid level_placements slot data");
     std::set<char> campaigns;
-    if (!hub_campaigns.isNull())
-    {
-        if (!hub_campaigns.isArray() || hub_campaigns.empty() || hub_campaigns.size() > 3)
+    if (!hub_campaigns.isArray() || hub_campaigns.empty() || hub_campaigns.size() > 3)
+        throw std::runtime_error("Invalid selected_campaigns slot data");
+    for (const auto &game : hub_campaigns)
+        if (!game.isUInt() || game.asUInt() < 1 || game.asUInt() > 3 || !campaigns.insert('0' + game.asUInt()).second)
             throw std::runtime_error("Invalid selected_campaigns slot data");
-        for (const auto &game : hub_campaigns)
-            if (!game.isUInt() || game.asUInt() < 1 || game.asUInt() > 3 ||
-                !campaigns.insert('0' + game.asUInt()).second)
-                throw std::runtime_error("Invalid selected_campaigns slot data");
-    }
     for (const auto &[destination, source] : secret_stages)
         if (selected.count(destination) && (!selected.count(source) || placements[destination] != destination))
             throw std::runtime_error("Invalid secret-stage placement");
@@ -54,14 +50,13 @@ static std::map<std::string, std::string> parse_placements(int mode, const Json:
     {
         const auto &destination = placements[source];
         const bool secret = std::any_of(secret_stages.begin(), secret_stages.end(),
-                                       [&](const auto &entry) { return source == entry.first; });
+                                        [&](const auto &entry) { return source == entry.first; });
         if (!access_item_id(source) || (!selected.count(source) && !ingame::collectible_spec(source.c_str())) ||
-            (mode != 2 && !selected.count(source)) ||
-            (campaigns.empty() ? !selected.count(source) : (!secret && !campaigns.count(source[1]))) ||
-            (secret && destination != source) ||
-            !destination.isString() || !selected.count(destination.asString()) ||
+            (mode != 2 && !selected.count(source)) || (!secret && !campaigns.count(source[1])) ||
+            (secret && destination != source) || !destination.isString() || !selected.count(destination.asString()) ||
             !destinations.insert(destination.asString()).second ||
-            ((source[0] == 'B' || !mode) && destination.asString() != source) ||
+            ((source[0] == 'B' || source == "L127" || destination == "L127" || !mode) &&
+             destination.asString() != source) ||
             (source[0] == 'L' && destination.asString()[0] != 'L') ||
             (mode == 1 && source[1] != destination.asString()[1]))
             throw std::runtime_error("Invalid level destination permutation");
@@ -80,16 +75,21 @@ bool level_locked(const SeedConfig &seed, const std::vector<std::pair<std::int64
                   const std::string &level, const std::set<std::int64_t> &cleared)
 {
     auto source = level.substr(0, 4);
+    const auto character_locked = [&](const std::string &key) {
+        return seed.shuffle_characters && !has_character(required_character(key), seed.starting_character, received);
+    };
     if (level == "L307-alternate" || level == "L319-alternate")
-        return !seed.levels.count(source) || (seed.level_access_locks && !has_access(received, source));
+        return !seed.levels.count(source) || character_locked(source) ||
+               (seed.level_access_locks && !has_access(received, source)) ||
+               (!seed.rules.gate_relics.empty() &&
+                !collectible_gate_met(seed.rules, level, "clear", ingame::owned_items(received)));
     if (source.size() == 4 && source[0] == 'S')
     {
         source[0] = 'L';
-        const auto route = std::find_if(c2_secret_entrances.begin(), c2_secret_entrances.end(), [&](const auto &entry) {
-            return source == entry.first;
-        });
+        const auto route = std::find_if(c2_secret_entrances.begin(), c2_secret_entrances.end(),
+                                        [&](const auto &entry) { return source == entry.first; });
         if (route == c2_secret_entrances.end() || !seed.levels.count(source) || !seed.levels.count(route->second) ||
-            (seed.level_access_locks && !has_access(received, source)))
+            character_locked(source) || (seed.level_access_locks && !has_access(received, source)))
             return true;
         if (level_accessible(seed, received, route->second, cleared))
             return false;
@@ -102,15 +102,24 @@ bool level_locked(const SeedConfig &seed, const std::vector<std::pair<std::int64
     auto physical = source;
     for (const auto &[secret, parent] : secret_stages)
         if (source == secret)
+        {
+            if (character_locked(parent))
+                return true;
             for (const auto &[entrance, target] : seed.placements)
                 if (target == parent)
                     physical = entrance;
+        }
     const auto bosses = seed.rules.boss_requirements.find(destination);
-    return (seed.rules.gated_finals.count(destination) && !cortex_requirements_met(seed.rules, received, cleared)) ||
+    const bool has_collectible_gates =
+        !seed.rules.gate_relics.empty() || !seed.rules.gate_crystals[1].empty() || !seed.rules.gate_crystals[2].empty();
+    return character_locked(destination) ||
+           (has_collectible_gates &&
+            !collectible_gate_met(seed.rules, destination, "clear", ingame::owned_items(received))) ||
+           (seed.rules.gated_finals.count(destination) && !cortex_requirements_met(seed.rules, received, cleared)) ||
            (bosses != seed.rules.boss_requirements.end() &&
-            !std::all_of(bosses->second.begin(), bosses->second.end(), [&](auto boss) { return cleared.count(boss); })) ||
-           !seed.levels.count(destination) ||
-           (seed.level_access_locks && !has_access(received, destination)) ||
+            !std::all_of(bosses->second.begin(), bosses->second.end(),
+                         [&](auto boss) { return cleared.count(boss); })) ||
+           !seed.levels.count(destination) || (seed.level_access_locks && !has_access(received, destination)) ||
            !hub_area_unlocked(seed, received, physical[1] - '0', hub_area(physical));
 }
 
@@ -129,9 +138,8 @@ bool hub_area_unlocked(const SeedConfig &seed, const std::vector<std::pair<std::
 bool level_accessible(const SeedConfig &seed, const std::vector<std::pair<std::int64_t, int>> &received,
                       const std::string &level, const std::set<std::int64_t> &cleared)
 {
-    const auto entrance = std::find_if(seed.placements.begin(), seed.placements.end(), [&](const auto &entry) {
-        return entry.second == level;
-    });
+    const auto entrance = std::find_if(seed.placements.begin(), seed.placements.end(),
+                                       [&](const auto &entry) { return entry.second == level; });
     return entrance != seed.placements.end() && !level_locked(seed, received, entrance->first, cleared);
 }
 
@@ -141,7 +149,8 @@ static CampaignGoals parse_goals(const Json::Value &levels, const std::set<std::
     if (goal["type"] == "cortex_requirements")
     {
         if (!goal.isObject() || goal.size() != 4 || !goal["boss_mode"].isString() ||
-            (goal["boss_mode"] != "cortex" && goal["boss_mode"] != "all_bosses" && goal["boss_mode"] != "cortex_last") ||
+            (goal["boss_mode"] != "cortex" && goal["boss_mode"] != "all_bosses" &&
+             goal["boss_mode"] != "cortex_last") ||
             !goal["requirements"].isObject() || goal["requirements"].empty() || goal["requirements"].size() > 2)
             throw std::runtime_error("Invalid Cortex requirements");
         Json::Value base_goal(Json::objectValue);
@@ -167,8 +176,11 @@ static CampaignGoals parse_goals(const Json::Value &levels, const std::set<std::
         throw std::runtime_error("Invalid victory_goal slot data");
     result.type = goal["type"].asString();
     result.required = goal["required"].asUInt();
-    if (result.type != "cortex" && result.type != "all_bosses" && result.type != "cortex_last" && result.type != "level_clears" &&
-        result.type != "token_hunt")
+    for (unsigned game = 1; game <= 3; ++game)
+        if (result.type == "secret_ending_" + std::to_string(game))
+            result.ending_campaign = game;
+    if (result.type != "cortex" && result.type != "all_bosses" && result.type != "cortex_last" &&
+        result.type != "level_clears" && result.type != "token_hunt" && !result.ending_campaign)
         throw std::runtime_error("Unknown victory goal type");
     for (const auto &value : levels)
     {
@@ -177,7 +189,10 @@ static CampaignGoals parse_goals(const Json::Value &levels, const std::set<std::
         const auto level = value.asString();
         const bool boss = level.size() == 4 && level[0] == 'B' && level[1] >= '1' && level[1] <= '3' &&
                           level[2] == '0' && level[3] >= '1' && level[3] <= (level[1] == '1' ? '6' : '5');
-        if (!boss || (result.type != "all_bosses" && result.type != "cortex_last" && level != "B106" && level != "B205" && level != "B305") ||
+        const bool hall = result.ending_campaign == 1 && level == "L127";
+        if ((!boss && !hall) ||
+            (!hall && result.type != "all_bosses" && result.type != "cortex_last" && level != "B106" &&
+             level != "B205" && level != "B305") ||
             !selected.count(level) || !result.levels.insert(level).second)
             throw std::runtime_error("Goal bosses must be unique selected bosses matching the goal type");
     }
@@ -196,7 +211,27 @@ static CampaignGoals parse_goals(const Json::Value &levels, const std::set<std::
             for (char number = '1'; number <= (level[1] == '1' ? '6' : '5'); ++number)
                 if (!result.levels.count(std::string("B") + level[1] + '0' + number))
                     throw std::runtime_error("All-bosses goal requires every boss in its goal campaigns");
-    if (result.type == "cortex" || result.type == "all_bosses" || result.type == "cortex_last")
+    if (result.ending_campaign)
+    {
+        const auto game = result.ending_campaign;
+        const auto expected = game == 1 ? "L127" : game == 2 ? "B205" : "B305";
+        if (result.levels != std::set<std::string>{expected} || result.required != (game == 1 ? 20u : 0u))
+            throw std::runtime_error("Invalid secret ending objective");
+        if (game > 1)
+            for (const auto &level : ingame::collectible_specs)
+                if (level.key[1] == '0' + game && std::strcmp(level.key, "L333") != 0 && !selected.count(level.key))
+                    throw std::runtime_error("Secret ending requires the complete original campaign");
+        result.ending_rewards = ingame::reward_items(game, ingame::RewardKind::Gems, selected, true);
+        for (auto kind : {ingame::RewardKind::Crystals, ingame::RewardKind::Relics})
+            if (game == 3 || (game == 2 && kind == ingame::RewardKind::Crystals))
+            {
+                const auto rewards = ingame::reward_items(game, kind, selected, true);
+                result.ending_rewards.insert(rewards.begin(), rewards.end());
+            }
+        if (game == 1 && result.ending_rewards.size() < 20)
+            throw std::runtime_error("Crash 1 secret ending needs at least 20 gems");
+    }
+    else if (result.type == "cortex" || result.type == "all_bosses" || result.type == "cortex_last")
     {
         if (result.levels.empty() || result.required)
             throw std::runtime_error("Boss goal requires bosses and no counter target");
@@ -211,6 +246,8 @@ unsigned goal_progress(const CampaignGoals &goals, const std::set<std::string> &
                        const std::map<CheckKey, std::int64_t> &checks, const std::set<std::int64_t> &acknowledged,
                        const std::vector<std::pair<std::int64_t, int>> &received)
 {
+    if (goals.ending_campaign)
+        return ingame::owned_rewards(goals.ending_rewards, ingame::owned_items(received));
     if (goals.type == "token_hunt")
         return static_cast<unsigned>(std::count_if(received.begin(), received.end(),
                                                    [](const auto &item) { return item.first == 0xcb0000 + 2203; }));
@@ -220,11 +257,28 @@ unsigned goal_progress(const CampaignGoals &goals, const std::set<std::string> &
         return completed.count(level) && check != checks.end() && acknowledged.count(check->second);
     }));
 }
+bool ending_items_ready(const CampaignGoals &goals, const std::vector<std::pair<std::int64_t, int>> &received)
+{
+    const auto target = goals.ending_campaign == 1 ? 20u : goals.ending_rewards.size();
+    return ingame::owned_rewards(goals.ending_rewards, ingame::owned_items(received)) >= target &&
+           std::count_if(received.begin(), received.end(), [&](const auto &item) {
+               return item.first == goals.ending_hub_item;
+           }) >= goals.ending_hub_count;
+}
+
 bool goals_complete(const CampaignGoals &goals, const std::set<std::string> &completed,
                     const std::map<CheckKey, std::int64_t> &checks, const std::set<std::int64_t> &acknowledged,
-                    const std::vector<std::pair<std::int64_t, int>> &received)
+                    const std::vector<std::pair<std::int64_t, int>> &received, save_probe::C2SecretExits c2_exits,
+                    bool ending_seen)
 {
-    if (goals.type == "cortex_requirements")
+    if (goals.ending_campaign)
+    {
+        if (!ending_items_ready(goals, received))
+            return false;
+        if ((goals.requires_ending_scene() && !ending_seen) || (goals.requires_c2_secret_exits() && !c2_exits.all()))
+            return false;
+    }
+    else if (goals.type == "cortex_requirements")
     {
         CheckRules rules;
         rules.cortex_requirements = goals.requirements;
@@ -245,6 +299,41 @@ bool goals_complete(const CampaignGoals &goals, const std::set<std::string> &com
         const auto check = checks.find({level, "clear"});
         return completed.count(level) && check != checks.end() && acknowledged.count(check->second);
     });
+}
+
+static const std::map<std::string, CheckKey> &location_catalogue()
+{
+    static const auto catalogue = [] {
+        const std::pair<std::int64_t, CheckKey> locations[]{
+#include "location_specs.inc"
+        };
+        std::map<std::string, CheckKey> result;
+        for (const auto &[id, check] : locations)
+            result.emplace(std::to_string(id), check);
+        for (const auto &box : box_specs)
+            result.emplace(std::to_string(box.id), CheckKey{box.level, box.event_name()});
+        return result;
+    }();
+    return catalogue;
+}
+
+Json::Value expand_checks(const Json::Value &slot)
+{
+    const auto &rules = slot["check_requirements"];
+    const auto &catalogue = location_catalogue();
+    if (!rules.isObject() || rules.empty() || rules.size() > catalogue.size())
+        throw std::runtime_error("Invalid NST check IDs");
+    const auto levels = parse_selected_levels(slot["selected_levels"]);
+    Json::Value checks(Json::objectValue);
+    for (const auto &id : rules.getMemberNames())
+    {
+        const auto found = catalogue.find(id);
+        if (found == catalogue.end() || !levels.count(found->second.first))
+            throw std::runtime_error("Unknown NST check ID or level outside the selected pool");
+        checks[id]["level"] = found->second.first;
+        checks[id]["event"] = found->second.second;
+    }
+    return checks;
 }
 
 static std::map<CheckKey, std::int64_t> parse_checks(const Json::Value &root)
@@ -272,18 +361,20 @@ static std::map<CheckKey, std::int64_t> parse_checks(const Json::Value &root)
             !parsed.emplace(CheckKey{value["level"].asString(), value["event"].asString()}, id).second)
             throw std::runtime_error("invalid checks slot data entry");
         const auto event = value["event"].asString(), level = value["level"].asString();
-        if (event.rfind("box:", 0) == 0 &&
-            std::none_of(std::begin(box_specs), std::end(box_specs), [&](const auto &box) {
-                return id == box.id && level == box.level && event == box.event_name();
-            }))
-            throw std::runtime_error("Box check differs from pinned crate manifest");
+        if (event.rfind("box:", 0) == 0)
+        {
+            const auto &catalogue = location_catalogue();
+            const auto found = catalogue.find(id_text);
+            if (found == catalogue.end() || found->second != CheckKey{level, event})
+                throw std::runtime_error("Box check differs from pinned crate manifest");
+        }
     }
     return parsed;
 }
 
 SeedConfig::SeedConfig(const Json::Value &data)
 {
-    if (data["protocol"] != seed_protocol)
+    if (!supported_seed_protocol(data["protocol"]))
         throw std::runtime_error("Unsupported seed protocol. Generate a seed with the current APWorld");
     if (!data["level_shuffle"].isInt())
         throw std::runtime_error("Invalid seed shuffle mode");
@@ -291,12 +382,51 @@ SeedConfig::SeedConfig(const Json::Value &data)
         throw std::runtime_error("Invalid seed lock settings");
     hub_area_locks = data["hub_area_locks"].asBool();
     level_access_locks = data["level_access_locks"].asBool();
-    checks = parse_checks(data["checks"]);
+    const auto expanded = expand_checks(data);
+    checks = parse_checks(expanded);
     levels = parse_selected_levels(data["selected_levels"]);
     shuffle = data["level_shuffle"].asInt();
     placements = parse_placements(shuffle, data["level_placements"], levels, data["selected_campaigns"]);
     goals = parse_goals(data["goal_levels"], levels, checks, data["victory_goal"]);
-    rules = compile_check_rules(checks, data, levels);
+    for (const auto *flag : {"boss_crystal_locks", "secret_relic_locks", "key_checks"})
+        if (data.isMember(flag) &&
+            (!data[flag].isBool() || (data[flag].asBool() && data["protocol"].asInt() < collectible_seed_protocol)))
+            throw std::runtime_error("Invalid collectible option for seed protocol");
+    if ((goals.ending_campaign && data["protocol"].asInt() < collectible_seed_protocol) ||
+        levels.count("L127") != (goals.ending_campaign == 1))
+        throw std::runtime_error("Invalid ending for seed protocol");
+    if (goals.ending_campaign && data["selected_campaigns"].isArray() &&
+        std::none_of(data["selected_campaigns"].begin(), data["selected_campaigns"].end(),
+                     [&](const auto &game) { return game.asUInt() == goals.ending_campaign; }))
+        throw std::runtime_error("Secret ending requires its campaign hub");
+    if (data["secret_relic_locks"] == true)
+        for (const auto &[portal, destination] : placements)
+            if ((portal == "L326" || portal == "L328" || portal == "L330" || destination == "L326" ||
+                 destination == "L328" || destination == "L330") &&
+                portal != destination)
+                throw std::runtime_error("Relic-locked entrances require their original stages");
+    for (const auto *level : {"L115", "L124"})
+        if (bool(checks.count({level, "key"})) != (data["key_checks"] == true && levels.count(level)))
+            throw std::runtime_error("Invalid Crash 1 key checks");
+    if (hub_area_locks && goals.ending_campaign)
+    {
+        const auto game = goals.ending_campaign;
+        goals.ending_hub_item = hub_access_item(game, game == 1 ? 3 : 5);
+        goals.ending_hub_count = game == 1 ? 2 : game == 2 ? 4 : 1;
+    }
+    rules = compile_check_rules(checks, data, levels, placements);
+    const auto &character = data["starting_character"];
+    const auto &shuffle_characters_value = data["shuffle_characters"];
+    if (data["protocol"].asInt() == character_seed_protocol)
+    {
+        if (!character.isUInt() || character.asUInt() < 1 || character.asUInt() > 2 ||
+            !shuffle_characters_value.isBool())
+            throw std::runtime_error("Invalid starting character settings");
+        starting_character = static_cast<Character>(character.asUInt());
+        shuffle_characters = shuffle_characters_value.asBool();
+    }
+    else if (data.isMember("starting_character") || data.isMember("shuffle_characters"))
+        throw std::runtime_error("Character settings require the current seed protocol");
     const auto &styles = data["movement_styles"];
     if (styles.isObject())
         for (const auto &level : styles.getMemberNames())

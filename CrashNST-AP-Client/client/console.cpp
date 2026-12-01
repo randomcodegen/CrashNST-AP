@@ -82,8 +82,8 @@ namespace ingame
     const std::vector<std::string> &commands()
     {
         static const std::vector<std::string> names{
-            "/help", "/server", "/port", "/slot", "/password", "/connect", "/disconnect", "/status", "/quit",
-            "/crashsanity", "/markers", "/boxmarkers", "/outoflogic", "/hubdistance", "/hubdistance_c1", "/hubdistance_c2", "/hubdistance_c3", "/tint_opacity", "/deathlink_amnesty", "/clear", "!help", "!license", "!options", "!admin", "!players", "!getitem", "!hint", "!hint_location", "!remaining",
+            "/help", "/server", "/port", "/slot", "/password", "/connect", "/disconnect", "/status", "/privacy", "/quit",
+            "/crashsanity", "/markers", "/boxmarkers", "/outoflogic", "/hubdistance", "/hubdistance_c1", "/hubdistance_c2", "/hubdistance_c3", "/hubscale", "/tint_opacity", "/deathlink_amnesty", "/clear", "!help", "!license", "!options", "!admin", "!players", "!getitem", "!hint", "!hint_location", "!remaining",
             "!missing", "!checked", "!status", "!release", "!collect", "!countdown", "!alias"};
         return names;
     }
@@ -162,6 +162,19 @@ namespace ingame
         }
         return result;
     }
+    bool server_input(const std::string &text)
+    {
+        return text.rfind("/server ", 0) == 0 || text.rfind("/port ", 0) == 0;
+    }
+
+    std::string connection_header(const Shared &state, bool reveal_server)
+    {
+        std::string text = state.binding;
+        if ((!state.privacy || reveal_server) && state.server_details[0])
+            text += std::string(" | ") + state.server_details;
+        return text;
+    }
+
     bool valid_server(const std::string &server)
     {
         auto host = server;
@@ -228,6 +241,16 @@ namespace ingame
         if (distance > max_hub_distance)
             throw std::invalid_argument("Use /hubdistance 0..100000 (0 hides labels)");
         return static_cast<unsigned>(distance);
+    }
+    unsigned hub_scale(const std::string &value)
+    {
+        if (value.empty() || value.size() > 3 ||
+            !std::all_of(value.begin(), value.end(), [](unsigned char c) { return c >= '0' && c <= '9'; }))
+            throw std::invalid_argument("Use /hubscale 50..200 (percent)");
+        const auto percent = static_cast<unsigned>(std::stoul(value));
+        if (!valid_hub_scale(percent))
+            throw std::invalid_argument("Use /hubscale 50..200 (percent)");
+        return percent;
     }
     bool entrance_label_visible(const std::array<float, 3> &player, const float *entrance, unsigned distance)
     {

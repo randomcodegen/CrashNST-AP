@@ -1,4 +1,5 @@
 #include "ingame_bridge.h"
+
 #include "game_memory.h"
 #include "game_hooks.h"
 #include "console.h"
@@ -65,8 +66,10 @@ BoxMarkers::BoxMarkers(DWORD pid, bool startup, unsigned marker_mode) : startup_
         std::memset(shared_, 0, sizeof(*shared_));
         shared_->version = ingame::protocol;
         shared_->bytes = sizeof(*shared_);
+        shared_->privacy = 1;
         shared_->box_half_size = 50;
         shared_->hub_label_distances = ingame::default_hub_distances;
+        shared_->hub_label_scale = ingame::default_hub_scale;
         shared_->tint_opacity = ingame::default_tint_opacity;
         if (const auto size = std::getenv("CRASH_NST_MARKER_SIZE"))
         {
@@ -234,10 +237,20 @@ void BoxMarkers::goal(const std::string &text)
     ++shared_->revision;
     unlock();
 }
-void BoxMarkers::connection(const std::string &text)
+void BoxMarkers::inventory(const ingame::CampaignInventory &text)
+{
+    lock();
+    for (unsigned game = 0; game < text.size(); ++game)
+        for (unsigned line = 0; line < text[game].size(); ++line)
+            ingame::copy(shared_->campaign_inventory[game][line], text[game][line]);
+    unlock();
+}
+void BoxMarkers::connection(const std::string &text, const std::string &server_details, bool privacy)
 {
     lock();
     ingame::copy(shared_->binding, text);
+    ingame::copy(shared_->server_details, server_details);
+    shared_->privacy = privacy;
     ++shared_->revision;
     unlock();
 }
@@ -267,16 +280,28 @@ void BoxMarkers::progress(const CheckProgress &counts, const std::map<std::strin
         throw std::runtime_error("Too many level labels");
     lock();
     shared_->level_count = 0;
-    const auto campaigns = campaign_progress(counts, placements);
+    const auto campaigns = campaign_progress(counts);
     for (unsigned i = 0; i < campaigns.size(); ++i)
+    {
         ingame::copy(shared_->campaign_counts[i], campaigns[i].text());
+        for (unsigned area = 1; area <= hub_area_count; ++area)
+        {
+            const char *kind = i == 0 ? "Island " : i == 1 ? "Floor " : "Section ";
+            const std::string label = area == secret_warp_room ? "Secret Warp Room"
+                                    : area == future_tense_platform ? "Future Tense lift" : kind + std::to_string(area);
+            ingame::copy(shared_->area_counts[i][area - 1], label + "  " + counts.areas[i][area - 1].text());
+        }
+    }
     for (const auto &[key, p] : counts.levels)
     {
         auto &level = shared_->levels[shared_->level_count++];
         ingame::copy(level.key, key);
         ingame::copy(level.title, p.title);
-        ingame::copy(level.counts, p.text());
+        ingame::copy(level.counts, p.summary_text());
         ingame::copy(level.collectible_counts, p.collectible_text());
+        const auto compact = p.compact_lines();
+        for (unsigned line = 0; line < compact.size(); ++line)
+            ingame::copy(level.compact_counts[line], compact[line]);
     }
     shared_->entrance_count = 0;
     std::set<char> hubs;
@@ -434,6 +459,15 @@ void BoxMarkers::hub_distance(const std::array<unsigned, 3> &distances)
         throw std::invalid_argument("Invalid hub label distance");
     lock();
     shared_->hub_label_distances = distances;
+    ++shared_->revision;
+    unlock();
+}
+void BoxMarkers::hub_scale(unsigned percent)
+{
+    if (!ingame::valid_hub_scale(percent))
+        throw std::invalid_argument("Invalid hub label scale");
+    lock();
+    shared_->hub_label_scale = percent;
     ++shared_->revision;
     unlock();
 }

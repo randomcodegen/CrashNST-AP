@@ -1,5 +1,6 @@
 #include "client_runtime.h"
 #include "game_runtime.h"
+#include "native_characters.h"
 #include <algorithm>
 #include <iostream>
 using save_probe::level_key;
@@ -25,7 +26,9 @@ void ClientRuntime::update_routing(ClientTick &tick)
     {
         try
         {
-            level_routing = std::make_unique<LevelRouting>(pid, tick.placements);
+            const auto prepare_character = seed->starting_character == Character::vanilla ? 0 :
+                                           reinterpret_cast<std::uintptr_t>(ingame::prepare_character_start);
+            level_routing = std::make_unique<LevelRouting>(pid, tick.placements, prepare_character);
             routing_start_count = 0;
             routing_secret_return_count = 0;
             gem_refresh.reset();
@@ -109,13 +112,67 @@ void ClientRuntime::update_zone(ClientTick &tick)
     {
         previous_access.clear();
     }
+    const auto *goal = tick.room_ready && tick.seed_matches ? &seed->goals : nullptr;
+    const auto campaign = goal ? goal->ending_campaign : 0u;
+    try
+    {
+        watch_secret_ending_start(campaign && goal->requires_ending_scene() && !session.ending_seen(campaign)
+                                      ? campaign : 0);
+        ending_watch_error.clear();
+    }
+    catch (const std::exception &error)
+    {
+        if (ending_watch_error != error.what())
+            std::cerr << "Secret ending start observer: " << error.what() << std::endl;
+        ending_watch_error = error.what();
+    }
     ActiveZone active_zone;
-    if (tick.room_ready)
+    if (tick.room_ready || ending_route_meta || level_routing)
         try
         {
-            if (!zone_base)
-                zone_base = nst_module_base(GetCurrentProcess());
-            active_zone = read_active_zone(GetCurrentProcess(), zone_base);
+            if (secret_ending_started(campaign))
+                record_secret_ending(tick, campaign);
+            const bool items_ready = campaign && ending_items_ready(*goal, tick.items);
+            if (level_routing)
+                level_routing->set_c2_secret_outro(campaign == 2 && items_ready && tick.c2_exits.all());
+            if (tick.room_ready)
+            {
+                if (!zone_base)
+                    zone_base = nst_module_base(GetCurrentProcess());
+                active_zone = read_active_zone(GetCurrentProcess(), zone_base);
+            }
+            const bool great_hall = campaign == 1;
+            record_secret_ending(tick, active_zone.secret_ending);
+            auto route = EndingRoute::Vanilla;
+            const char *graph = nullptr;
+            if (campaign == 3 && active_zone.key == "B305")
+            {
+                graph = c3_ending_graph;
+                route = items_ready ? EndingRoute::Secret : EndingRoute::Normal;
+            }
+            else if (great_hall && active_zone.key == "L127" && !items_ready)
+            {
+                graph = c1_ending_graph;
+                route = EndingRoute::Normal;
+            }
+            if (ending_route_meta && (route == EndingRoute::Vanilla || ending_route_campaign != campaign ||
+                                     applied_ending_route != route || !(active_zone == previous_zone)))
+            {
+                set_ending_route(GetCurrentProcess(), zone_base, ending_route_meta, ending_route_campaign, EndingRoute::Vanilla);
+                ending_route_meta = 0;
+            }
+            if (graph && !ending_route_meta)
+            {
+                const auto meta = ending_graph_metadata(GetCurrentProcess(), zone_base, graph);
+                if (meta && set_ending_route(GetCurrentProcess(), zone_base, meta, campaign, route))
+                {
+                    ending_route_meta = meta;
+                    ending_route_campaign = campaign;
+                    applied_ending_route = route;
+                    if (campaign == 3)
+                        std::cout << "Crash 3 Cortex outro route: " << (items_ready ? "secret" : "normal") << " (AP collectibles).\n";
+                }
+            }
             zone_error.clear();
         }
         catch (const std::exception &e)
@@ -151,25 +208,42 @@ void ClientRuntime::update_ownership(ClientTick &tick)
 {
     AbilityOwnership desired_abilities{};
     GemOwnership desired_gems{};
+    int crash1_gems = -1;
     if (tick.room_ready)
     {
         std::set<std::int64_t> received;
         std::set<char> campaigns;
         for (const auto &item : tick.items)
             received.insert(item.first);
-        for (auto id : session.local_collectibles())
-        {
-            const auto item = ingame::local_collectible_item(session.slot_data(), id);
-            if (ingame::colored_gem_item(item))
-                received.insert(item);
-        }
         for (const auto &level : tick.levels)
             if (level.size() == 4)
                 campaigns.insert(level[1]);
         desired_gems = gem_ownership(received, campaigns);
         desired_abilities = ability_ownership(received, campaigns);
+        if (campaigns.count('1'))
+        {
+            static const auto c1_gems = ingame::reward_items(1, ingame::RewardKind::Gems);
+            crash1_gems = ingame::owned_rewards(c1_gems, received);
+        }
     }
-    ingame::configure_gem_menu(desired_gems, tick.room_ready);
+    ingame::configure_gem_menu(desired_gems, tick.room_ready, crash1_gems);
+    if (tick.room_valid && box_markers && !box_markers->startup() && !game_tick &&
+        std::chrono::steady_clock::now() >= next_game_tick_probe)
+    {
+        next_game_tick_probe = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+        try
+        {
+            game_tick = std::make_unique<GemRefreshAccess>(pid, box_markers->tick());
+            game_tick_error.clear();
+            std::cout << "AP game-thread update attached.\n";
+        }
+        catch (const std::exception &error)
+        {
+            if (game_tick_error != error.what())
+                std::cerr << "AP game-thread update: " << error.what() << '\n';
+            game_tick_error = error.what();
+        }
+    }
     const auto attach_abilities = [&](const GemDiscovery &found) {
         if (!found.power_meta ||
             (ability_access && ability_access->meta() == found.power_meta &&
@@ -232,9 +306,14 @@ void ClientRuntime::update_ownership(ClientTick &tick)
     }
     if (gem_discovery.valid() && gem_discovery.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
     {
+        auto secret_handle = gem_cache.secret_handle;
         try
         {
             const auto found = gem_discovery.get();
+            if (found.secret_handle)
+                secret_handle = found.secret_handle;
+            if (!found.error.empty())
+                throw std::runtime_error(found.error);
             if (tick.room_valid && found.registry_metadata && !gem_cache.registry_metadata)
                 std::cout << "Engine metadata registry attached. Script discovery uses validated pointers.\n";
             if (tick.room_valid)
@@ -284,6 +363,7 @@ void ClientRuntime::update_ownership(ClientTick &tick)
             }
             gem_error = error.what();
             gem_cache = {};
+            gem_cache.secret_handle = secret_handle;
         }
         next_gem_probe = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     }
@@ -314,7 +394,7 @@ void ClientRuntime::update_ownership(ClientTick &tick)
             gem_cache = {};
         }
     }
-    if (!gem_refresh && (!gem_access.empty() || level_routing) && gem_cache.power_meta && tick.room_ready)
+    if (game_tick && !gem_refresh && (!gem_access.empty() || level_routing) && gem_cache.power_meta && tick.room_ready)
     {
         try
         {
@@ -322,7 +402,7 @@ void ClientRuntime::update_ownership(ClientTick &tick)
             for (const auto &[name, access] : gem_access)
                 jobs.push_back(access->refresh_job());
             gem_refresh = std::make_unique<GemRefreshAccess>(pid, gem_cache, jobs, desired_gems,
-                                                             box_markers ? box_markers->tick() : 0);
+                                                             box_markers ? box_markers->tick() : 0, *game_tick);
             gem_refresh_pending = true;
             std::cout << "AP gem game-thread refresh attached.\n" << std::flush;
         }

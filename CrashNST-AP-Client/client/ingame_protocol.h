@@ -9,6 +9,7 @@
 #include <string>
 #include <type_traits>
 #include "collectibles.h"
+#include "hub_access.h"
 
 namespace ingame
 {
@@ -30,9 +31,11 @@ namespace ingame
                 return i;
         return 5;
     }
-    constexpr unsigned protocol = 19, max_boxes = 8192, max_levels = 112;
-    constexpr unsigned default_hub_distance = 250, max_hub_distance = 100000;
-    constexpr std::array<unsigned, 3> default_hub_distances{default_hub_distance, default_hub_distance, default_hub_distance};
+    constexpr unsigned protocol = 26, max_boxes = 8192, max_levels = 112;
+    constexpr unsigned max_hub_distance = 100000;
+    constexpr std::array<unsigned, 3> default_hub_distances{110, 600, 85};
+    constexpr unsigned min_hub_scale = 50, default_hub_scale = 100, max_hub_scale = 200;
+    inline bool valid_hub_scale(unsigned percent) { return percent >= min_hub_scale && percent <= max_hub_scale; }
     constexpr float default_tint_opacity = 0.75f;
     inline bool valid_tint_opacity(float opacity) { return std::isfinite(opacity) && opacity >= 0 && opacity <= 1; }
     inline std::array<float, 4> tint_blend(unsigned color, float opacity)
@@ -63,7 +66,8 @@ namespace ingame
     };
     struct Level
     {
-        char key[5]{}, title[160]{}, counts[48]{}, collectible_counts[128]{};
+        char key[5]{}, title[160]{}, counts[96]{}, collectible_counts[128]{};
+        char compact_counts[3][96]{};
         unsigned style = 0;
     };
     struct Entrance
@@ -100,11 +104,16 @@ namespace ingame
         std::uint64_t c3_buttons_active = 0;
         float box_half_size = 50;
         std::array<unsigned, 3> hub_label_distances = default_hub_distances;
+        unsigned hub_label_scale = default_hub_scale;
         float tint_opacity = default_tint_opacity;
         unsigned command_read = 0, command_write = 0;
+        unsigned privacy = 1;
         char status[256]{}, binding[256]{}, error[256]{};
+        char server_details[540]{};
         char campaign_counts[3][48]{};
-        char goal_counts[64]{};
+        char area_counts[3][hub_area_count][48]{};
+        char campaign_inventory[3][3][160]{};
+        char goal_counts[128]{};
         char completion[1024 * 1024]{}; // NUL-separated commands, item names, location names.
         unsigned completion_bytes = 0, item_start = 0, location_start = 0;
         Box boxes[max_boxes]{};
@@ -169,18 +178,24 @@ namespace ingame
     {
         if (!(s.version == protocol && s.bytes == sizeof(Shared) && s.box_count <= max_boxes &&
               s.marker_mode <= MarkersTint && s.level_count <= max_levels && s.entrance_count <= max_levels && s.line_count <= max_lines && s.line_begin < max_lines && s.line_write >= s.line_count && s.collectible_count <= max_levels && s.collectible_observation_count <= max_levels && s.c3_buttons_ready <= 1 && !(s.c3_buttons_active >> 36) &&
-              s.completion_bytes <= sizeof(s.completion) && s.item_start <= s.location_start &&
+              s.privacy <= 1 && s.completion_bytes <= sizeof(s.completion) && s.item_start <= s.location_start &&
               s.location_start <= s.completion_bytes && s.command_write - s.command_read <= max_commands &&
               std::isfinite(s.box_half_size) && s.box_half_size >= 10 && s.box_half_size <= 250 &&
-              std::all_of(s.hub_label_distances.begin(), s.hub_label_distances.end(), [](unsigned distance) { return distance <= max_hub_distance; }) && valid_tint_opacity(s.tint_opacity)))
+              std::all_of(s.hub_label_distances.begin(), s.hub_label_distances.end(), [](unsigned distance) { return distance <= max_hub_distance; }) &&
+              valid_hub_scale(s.hub_label_scale) && valid_tint_opacity(s.tint_opacity)))
             return false;
         const auto terminated = [](const auto &text)
         { return std::memchr(text, 0, sizeof(text)) != nullptr; };
-        if (!terminated(s.status) || !terminated(s.binding) || !terminated(s.error) || !terminated(s.goal_counts))
+        if (!terminated(s.status) || !terminated(s.binding) || !terminated(s.error) ||
+            !terminated(s.server_details) || !terminated(s.goal_counts))
             return false;
         for (const auto &counts : s.campaign_counts)
             if (!terminated(counts))
                 return false;
+        for (const auto &campaign : s.area_counts)
+            for (const auto &counts : campaign)
+                if (!terminated(counts))
+                    return false;
         for (unsigned i = 0; i < s.collectible_count; ++i)
         {
             const auto &c = s.collectibles[i];
@@ -200,18 +215,27 @@ namespace ingame
             if (!terminated(c.key))
                 return false;
             const auto spec = collectible_spec(c.key);
-            if (!spec || (c.mask & ~collectible_mask(*spec)))
+            if (!spec || (c.mask & ~(collectible_mask(*spec) | key_pickup_mask(c.key))))
                 return false;
             for (unsigned j = 0; j < i; ++j)
                 if (!std::strcmp(c.key, s.collectible_observations[j].key))
                     return false;
         }
+        for (const auto &campaign : s.campaign_inventory)
+            for (const auto &line : campaign)
+                if (!terminated(line))
+                    return false;
         for (unsigned i = 0; i < s.box_count; ++i)
             if (!terminated(s.boxes[i].level) || !terminated(s.boxes[i].name) || box_color_index(s.boxes[i].color) >= 5)
                 return false;
         for (unsigned i = 0; i < s.level_count; ++i)
+        {
             if (!terminated(s.levels[i].key) || !terminated(s.levels[i].title) || !terminated(s.levels[i].counts) || !terminated(s.levels[i].collectible_counts) || s.levels[i].style > 3)
                 return false;
+            for (const auto &line : s.levels[i].compact_counts)
+                if (!terminated(line))
+                    return false;
+        }
         for (unsigned i = 0; i < s.entrance_count; ++i)
             if (!terminated(s.entrances[i].hub) || !terminated(s.entrances[i].destination) || !terminated(s.entrances[i].source) ||
                 s.entrances[i].c3_button < -1 || s.entrances[i].c3_button >= 36)

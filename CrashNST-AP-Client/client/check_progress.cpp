@@ -1,4 +1,5 @@
 #include "check_progress.h"
+#include "character_options.h"
 #include "ingame_protocol.h"
 #include "hub_access.h"
 #include "game_hooks.h"
@@ -12,6 +13,7 @@ namespace
         const char *key;
         const char *title;
         std::map<std::string, std::vector<std::int64_t>> rules;
+        std::set<std::int64_t> secret_checks{};
     };
     const LogicLevel catalogue[]{
 #include "check_logic_specs.inc"
@@ -31,6 +33,7 @@ namespace
         for (unsigned game = 1; game <= 3; ++game)
             for (unsigned area = 2; area <= (game == 1 ? 3u : 5u); ++area)
                 result.insert(hub_access_item(game, area));
+        result.insert(std::begin(character_items) + 1, std::end(character_items));
         return result;
     }
     std::map<std::int64_t, unsigned> item_counts(const Json::Value &rule, const std::set<std::int64_t> &valid)
@@ -54,16 +57,56 @@ unsigned box_marker_color(bool spoilers, const Json::Value &location_flags, std:
         return 0;
     return ingame::item_color((flags.asUInt() & 4) ? 1u : flags.asUInt());
 }
+void CheckCounts::add(bool completed, bool reachable, bool known)
+{
+    done += completed;
+    possible += completed || reachable;
+    ++total;
+    logic_known = logic_known && known;
+}
 std::string CheckCounts::text() const
 {
-    return std::to_string(done) + "/" + (logic_known ? std::to_string(in_logic) : "?") + " (" + std::to_string(total) +
+    return std::to_string(done) + "/" + (logic_known ? std::to_string(possible) : "?") + " (" + std::to_string(total) +
            ")";
+}
+std::string LevelProgress::summary_text() const
+{
+    auto result = text();
+    if (boxes.total)
+        result += "   B: " + boxes.text();
+    if (clears.total)
+        result += "   E: " + clears.text();
+    return result;
+}
+std::string CheckCounts::compact_text() const
+{
+    auto result = std::to_string(done) + "/" + (logic_known ? std::to_string(possible) : "?");
+    if (!logic_known || possible != total)
+        result += " (" + std::to_string(total) + ")";
+    return result;
+}
+std::array<std::string, 3> LevelProgress::compact_lines() const
+{
+    std::array<std::string, 3> result{compact_text(), "", ""};
+    const auto add = [&](unsigned line, const char *name, const CheckCounts &counts) {
+        if (!counts.total)
+            return;
+        if (!result[line].empty())
+            result[line] += ' ';
+        result[line] += std::string(name) + ':' + counts.compact_text();
+    };
+    add(0, "E", clears);
+    add(1, "B", boxes);
+    add(1, "C", collectibles[1]);
+    add(2, "G", collectibles[0]);
+    add(2, "R", collectibles[2]);
+    return result;
 }
 std::string LevelProgress::collectible_text() const
 {
     std::string result;
-    const char *labels[]{"C", "P", "R"};
-    for (unsigned i = 0; i < collectibles.size(); ++i)
+    const char *labels[]{"G", "C", "R"};
+    for (unsigned i : {1u, 0u, 2u})
         if (collectibles[i].total)
         {
             if (!result.empty())
@@ -72,36 +115,38 @@ std::string LevelProgress::collectible_text() const
         }
     return result;
 }
-std::array<LevelProgress, 3> campaign_progress(const CheckProgress &progress,
-                                               const std::map<std::string, std::string> &placements)
+std::array<CheckCounts, 3> campaign_progress(const CheckProgress &progress)
 {
-    std::array<LevelProgress, 3> result{};
-    std::map<std::string, std::string> entrances;
-    for (const auto &[source, destination] : placements)
-        entrances[destination] = source;
-    for (const auto &[destination, level] : progress.levels)
-    {
-        auto parent = destination;
-        for (const auto &[secret, source] : secret_stages)
-            if (destination == secret)
-                parent = source;
-        const auto found = entrances.find(parent);
-        const auto &source = found == entrances.end() ? destination : found->second;
-        if (source.size() != 4 || source[1] < '1' || source[1] > '3')
-            continue;
-        auto &campaign = result[source[1] - '1'];
-        campaign.done += level.done;
-        campaign.in_logic += level.in_logic;
-        campaign.total += level.total;
-        campaign.logic_known = campaign.logic_known && level.logic_known;
-    }
+    std::array<CheckCounts, 3> result{};
+    for (unsigned i = 0; i < result.size(); ++i)
+        for (const auto &area : progress.areas[i])
+        {
+            result[i].done += area.done;
+            result[i].possible += area.possible;
+            result[i].total += area.total;
+            result[i].logic_known = result[i].logic_known && area.logic_known;
+        }
     return result;
 }
 
 CheckRules compile_check_rules(const std::map<std::pair<std::string, std::string>, std::int64_t> &checks,
-                               const Json::Value &slot_data, const std::set<std::string> &selected)
+                               const Json::Value &slot_data, const std::set<std::string> &selected,
+                               const std::map<std::string, std::string> &placements)
 {
+    std::map<std::string, std::string> entrances;
+    for (const auto &[source, destination] : placements)
+        entrances[destination] = source;
+    const auto &hubs = slot_data["selected_campaigns"];
+    const auto has_hub = [&](unsigned campaign) {
+        return std::any_of(hubs.begin(), hubs.end(),
+                                             [&](const auto &hub) { return hub == campaign; });
+    };
     CheckRules result;
+    if (slot_data["boss_crystal_locks"] == true)
+        for (unsigned game : {2u, 3u})
+            result.gate_crystals[game - 1] = ingame::reward_items(game, ingame::RewardKind::Crystals, selected);
+    if (slot_data["secret_relic_locks"] == true)
+        result.gate_relics = ingame::reward_items(3, ingame::RewardKind::Relics, selected);
     const auto &victory = slot_data["victory_goal"];
     if (victory["type"] == "cortex_requirements")
     {
@@ -141,7 +186,7 @@ CheckRules compile_check_rules(const std::map<std::pair<std::string, std::string
     static const auto valid_items = known_items();
     const bool rules_valid = rules.isObject() && rules.size() == checks.size();
     const auto &alternate_rules = slot_data["alternate_check_requirements"];
-    bool alternatives_valid = alternate_rules.isNull() || (alternate_rules.isObject() && alternate_rules.size() <= checks.size());
+    bool alternatives_valid = alternate_rules.isObject() && alternate_rules.size() <= checks.size();
     if (alternate_rules.isObject())
     {
         std::set<std::string> check_ids;
@@ -175,14 +220,13 @@ CheckRules compile_check_rules(const std::map<std::pair<std::string, std::string
                         ++counts[item.asInt64()] > hub_item_limit(item.asInt64()))
                         throw std::runtime_error("Unknown local collectible requirement");
                 const auto &alternatives = local_sources[id]["alternate_requirements"];
-                if (!alternatives.isNull() && (!alternatives.isArray() || alternatives.size() > 2))
+                if (!alternatives.isArray() || alternatives.size() > 2)
                     throw std::runtime_error("Invalid local collectible routes");
                 for (const auto &route : alternatives)
                     item_counts(route, valid_items);
                 // reachable vanilla pickups do not activate platforms until actually collected
                 const auto item = local_sources[id]["item"].asInt64();
-                if (ingame::colored_gem_item(item))
-                    result.local_reward_items.emplace(address, item);
+                result.local_reward_items.emplace(address, item);
             }
         }
         catch (const std::exception &e)
@@ -228,11 +272,58 @@ CheckRules compile_check_rules(const std::map<std::pair<std::string, std::string
                 known = false;
                 result.error = error.what();
             }
-        result.checks.push_back({key, id, level ? level->title : key.first, std::move(required), known, std::move(alternatives)});
+        auto parent = key.first;
+        for (const auto &[secret, source] : secret_stages)
+            if (key.first == secret)
+                parent = source;
+        const auto entrance = entrances.find(parent);
+        const auto &physical = entrance == entrances.end() ? key.first : entrance->second;
+        unsigned campaign = physical[1] - '0';
+        unsigned area = hub_area(physical);
+        const unsigned native_campaign = key.first[1] - '0';
+        if (has_hub(native_campaign) &&
+            ((level && level->secret_checks.count(id)) || key.first == "L226" || key.first == "L227"))
+        {
+            campaign = native_campaign;
+            area = secret_warp_room;
+        }
+        else if (physical == "L326" || physical == "L328" || physical == "L330")
+            area = secret_warp_room;
+        else if (physical == "L333")
+            area = future_tense_platform;
+        result.checks.push_back({key, id, level ? level->title : key.first, std::move(required), known,
+                                 std::move(alternatives), campaign, area});
         if (!known && result.error.empty())
             result.error = "Unknown check requirements. Affected reachable markers hidden";
     }
     return result;
+}
+
+BossCrystalProgress boss_crystal_progress(const CheckRules &rules, const std::string &boss,
+                                           const std::set<std::int64_t> &owned)
+{
+    if (boss.size() != 4 || boss[0] != 'B' || (boss[1] != '2' && boss[1] != '3'))
+        return {};
+    const auto &crystals = rules.gate_crystals[boss[1] - '1'];
+    if (crystals.empty())
+        return {};
+    return {ingame::owned_rewards(crystals, owned), static_cast<unsigned>(boss[3] - '0') * 5};
+}
+
+bool collectible_gate_met(const CheckRules &rules, const std::string &level, const std::string &event,
+                          const std::set<std::int64_t> &owned)
+{
+    if (const auto crystals = boss_crystal_progress(rules, level, owned); crystals.required)
+        return crystals.owned >= crystals.required;
+    if (rules.gate_relics.empty())
+        return true;
+    unsigned target = 0;
+    if (level == "L326") target = 5;
+    if (level == "L307-alternate" || (level == "L307" && event == "extra_gem")) target = 10;
+    if (level == "L328") target = 15;
+    if (level == "L319-alternate" || (level == "L319" && (event == "gem" || event == "extra_gem"))) target = 20;
+    if (level == "L330") target = 25;
+    return !target || ingame::owned_rewards(rules.gate_relics, owned) >= target;
 }
 
 unsigned requirement_progress(const CheckRules &rules, const std::string &kind,
@@ -267,6 +358,12 @@ CheckProgress check_progress(const CheckRules &rules, const std::vector<std::pai
     for (const auto &[location, item] : rules.local_reward_items)
         if (local_collected.count(location))
             owned[item] = std::max(owned[item], 1u);
+    std::set<std::int64_t> owned_ids;
+    for (const auto &[item, count] : owned)
+        if (count)
+            owned_ids.insert(item);
+    const bool frenzy_relics_met = collectible_gate_met(rules, "L319-alternate", "clear", owned_ids);
+    static const auto &frenzy_secret_checks = level_logic("L319")->secret_checks;
     for (const auto &rule : rules.checks)
     {
         const auto &key = rule.key;
@@ -280,18 +377,7 @@ CheckProgress check_progress(const CheckRules &rules, const std::vector<std::pai
                             : event == "relic"                       ? &count.collectibles[2]
                                                                      : nullptr;
         count.title = rule.title;
-        ++count.total;
-        if (collectible)
-            ++collectible->total;
         const bool done = checked.count(id) || pending.count(id);
-        if (done)
-            ++count.done;
-        if (done && collectible)
-            ++collectible->done;
-        if (!known)
-            count.logic_known = false;
-        if (!known && collectible)
-            collectible->logic_known = false;
         if (!known && result.error.empty())
             result.error = "Unknown check requirements. Affected reachable markers hidden";
         const auto bosses = rules.boss_requirements.find(key.first);
@@ -302,14 +388,27 @@ CheckProgress check_progress(const CheckRules &rules, const std::vector<std::pai
         const auto satisfied = [&](const auto &needed) {
             return std::all_of(needed.begin(), needed.end(), [&](const auto &item) { return owned[item.first] >= item.second; });
         };
-        if (known && bosses_cleared && final_ready && (satisfied(required) || std::any_of(rule.alternatives.begin(), rule.alternatives.end(), satisfied)))
-        {
-            ++count.in_logic;
-            if (collectible)
-                ++collectible->in_logic;
-            if (!done)
-                result.reachable.insert(id);
-        }
+        const bool frenzy_crate = key.first == "L319" &&
+                                  event.rfind("box:", 0) == 0;
+        const bool primary_open = frenzy_relics_met || !frenzy_crate || !frenzy_secret_checks.count(id);
+        const bool alternate_open = (!frenzy_crate || frenzy_relics_met) &&
+                                    (key.first != "L307" || event != "clear" ||
+                                     collectible_gate_met(rules, "L307-alternate", event, owned_ids));
+        const bool reachable = !done && known && bosses_cleared && final_ready &&
+                               collectible_gate_met(rules, key.first, event, owned_ids) &&
+                               ((primary_open && satisfied(required)) ||
+                                (alternate_open && std::any_of(rule.alternatives.begin(), rule.alternatives.end(), satisfied)));
+        count.add(done, reachable, known);
+        if (event == "clear")
+            count.clears.add(done, reachable, known);
+        else if (event.rfind("box:", 0) == 0)
+            count.boxes.add(done, reachable, known);
+        if (collectible)
+            collectible->add(done, reachable, known);
+        if (rule.campaign >= 1 && rule.campaign <= 3 && rule.area >= 1 && rule.area <= hub_area_count)
+            result.areas[rule.campaign - 1][rule.area - 1].add(done, reachable, known);
+        if (reachable)
+            result.reachable.insert(id);
     }
     return result;
 }

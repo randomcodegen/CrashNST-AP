@@ -31,6 +31,8 @@ public:
     void flush();
     std::map<char, std::string> hub_entrances() const;
     void remember_entrance(const std::string &entrance);
+    bool ending_seen(unsigned campaign) const;
+    void record_ending(unsigned campaign);
     bool ready() const { return lease_ != INVALID_HANDLE_VALUE; }
     std::string seed() const { return data_["seed"].asString(); }
     int team() const { return data_["team"].asInt(); }
@@ -55,9 +57,11 @@ public:
     Json::Value cloud_progress() const;
     void restore_cloud_progress(const Json::Value &progress);
     const Json::Value &slot_data() const { return data_["slot_data"]; }
+    const Json::Value &checks() const { return expanded_checks_; }
 
 private:
     Json::Value data_;
+    Json::Value expanded_checks_;
     std::filesystem::path path_;
     HANDLE lease_ = INVALID_HANDLE_VALUE;
     bool dirty_ = false;

@@ -1,8 +1,12 @@
 #include "game_memory.h"
+#include "hub_access.h"
+#include "engine_memory.h"
+#include "function_hook.h"
 
 #include <psapi.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <cmath>
 #include <cctype>
@@ -11,6 +15,7 @@
 #include <set>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -2053,8 +2058,9 @@ GemDiscovery find_gem_routes(DWORD pid, const GemDiscovery &cached)
         if (slot)
         {
             if (*slot && *slot != meta)
-                throw std::runtime_error("Multiple engine graphs found: " + name);
-            *slot = meta;
+                found.error = "Multiple engine graphs found: " + name;
+            else
+                *slot = meta;
         }
     };
     try
@@ -2166,15 +2172,29 @@ GemDiscovery find_gem_routes(DWORD pid, const GemDiscovery &cached)
                             }
                             if (found.handles[i] && value<std::uintptr_t>(found.handles[i]->data(), 40) !=
                                                         value<std::uintptr_t>(handle.data(), 40))
-                                throw std::runtime_error("Ambiguous local gem variable");
-                            found.handles[i] = handle;
+                                found.error = "Ambiguous local gem variable";
+                            else
+                                found.handles[i] = handle;
                         }
                 }
             }
         address = end;
     }
-    probe_gem_templates_at(process.get(), found);
-    found.upgrades = ability_handles_at(process.get(), found.power_meta - 67452, base);
+    try
+    {
+        if (!found.error.empty())
+            throw std::runtime_error(found.error);
+        probe_gem_templates_at(process.get(), found);
+        found.upgrades = ability_handles_at(process.get(), found.power_meta - 67452, base);
+    }
+    catch (const std::exception &error)
+    {
+        // the routing selector was validated separately during the scan
+        GemDiscovery partial;
+        partial.secret_handle = found.secret_handle;
+        partial.error = error.what();
+        return partial;
+    }
     return found;
 }
 
@@ -2820,13 +2840,26 @@ std::vector<unsigned char> gem_route_chain(const GemTemplates &templates, const 
     return result;
 }
 
+std::uintptr_t probe_game_tick_call(HANDLE process, const std::array<unsigned char, 5> &override_call)
+{
+    const auto base = module_base(process);
+    constexpr std::array<unsigned char, 16> caller{{0x48, 0x8b, 0x4f, 0x10, 0x48, 0x8b, 0xf0, 0xe8, 0x12, 0x2d, 0x32, 0, 0x48, 0x8b, 0xce, 0x48}};
+    auto expected = caller;
+    if (override_call[0])
+        std::copy(override_call.begin(), override_call.end(), expected.begin() + 7);
+    if (read<16>(process, base + 0x4acbf2) != expected ||
+        read<4>(process, base + 0x7cf910) != std::array<unsigned char, 4>{{0x48, 0x8b, 0xc1, 0xc3}})
+        throw std::runtime_error("Game-thread update call differs from the verified build or has another override");
+    return base + 0x4acbf9;
+}
+
 GemRefreshProbe probe_gem_refresh_at(HANDLE process, const GemDiscovery &found,
                                      const std::array<unsigned char, 5> &override_call)
 {
     probe_gem_templates_at(process, found);
     const auto base = module_base(process), slab = found.power_meta - 67452;
     GemRefreshProbe p;
-    p.call = base + 0x4acbf9;
+    p.call = probe_game_tick_call(process, override_call);
     p.context = base + 0x1ac1dd8;
     p.manager = base + 0x1a64690;
     p.campaign = base + 0x131400;
@@ -2839,20 +2872,10 @@ GemRefreshProbe probe_gem_refresh_at(HANDLE process, const GemDiscovery &found,
     // Spawned VSC instances are absent from their direct type lists. CEntityEvents owners are tracked.
     p.events_vtable = base + 0x14cb600;
     p.events_meta = value<std::uintptr_t>(read<8>(process, base + 0x1a744a0).data(), 0);
-    constexpr std::array<unsigned char, 5> original_call{{0xe8, 0x12, 0x2d, 0x32, 0}};
-    constexpr std::array<unsigned char, 16> caller{{0x48, 0x8b, 0x4f, 0x10, 0x48, 0x8b, 0xf0, 0xe8, 0x12, 0x2d, 0x32, 0, 0x48, 0x8b, 0xce, 0x48}};
-    auto guard = read<16>(process, base + 0x4acbf2);
-    // Only bytes +7..11 are replaceable here. the surrounding instructions still identify the expected caller.
-    const auto expected = override_call[0] ? override_call : original_call;
-    auto pinned = caller;
-    std::copy(expected.begin(), expected.end(), pinned.begin() + 7);
-    // compare the call independently. gotta make sure to not mask a foreign instruction replacement
-    if (guard != pinned || read<5>(process, p.call) != expected ||
-        read<8>(process, base + 0x44a9b0) != std::array<unsigned char, 8>{{0x48, 0x8b, 0x05, 0xe9, 0x9a, 0x62, 0x01, 0xc3}} ||
+    if (read<8>(process, base + 0x44a9b0) != std::array<unsigned char, 8>{{0x48, 0x8b, 0x05, 0xe9, 0x9a, 0x62, 0x01, 0xc3}} ||
         value<std::uintptr_t>(read<8>(process, p.events_vtable).data(), 0) != base + 0x44a9b0 ||
         read<5>(process, base + 0x4512e0) != std::array<unsigned char, 5>{{0x48, 0x8b, 0x41, 0x38, 0xc3}} ||
         value<std::uintptr_t>(read<8>(process, p.component_vtable).data(), 0) != base + 0x4512e0 ||
-        read<4>(process, base + 0x7cf910) != std::array<unsigned char, 4>{{0x48, 0x8b, 0xc1, 0xc3}} ||
         read<16>(process, p.list) != std::array<unsigned char, 16>{{0x48, 0x89, 0x5c, 0x24, 0x20, 0x4c, 0x89, 0x44, 0x24, 0x18, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48}} ||
         read<16>(process, p.release) != std::array<unsigned char, 16>{{0x48, 0x85, 0xc9, 0x0f, 0x85, 0x87, 0xcf, 0xfe, 0xff, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc}} ||
         read<16>(process, p.campaign) != std::array<unsigned char, 16>{{0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0x48, 0x8b, 0x0d, 0x80, 0xa2, 0x92, 0x01}} ||
@@ -3024,8 +3047,10 @@ std::vector<unsigned char> gem_refresh_stub(const GemRefreshProbe &p,
                                             const std::vector<GemRouteProbe> &jobs, std::uintptr_t remote,
                                             std::uintptr_t addon_tick)
 {
-    if (!remote || !p.context || !p.manager || !p.campaign || !p.list || !p.release || !p.execute ||
-        !p.component_vtable || !p.data_vtable || !p.meta_vtable || !p.events_meta || !p.events_vtable || jobs.size() > 3)
+    const bool refresh_gems = p.context != 0;
+    if (!remote || (refresh_gems && (!p.manager || !p.campaign || !p.list || !p.release || !p.execute ||
+        !p.component_vtable || !p.data_vtable || !p.meta_vtable || !p.events_meta || !p.events_vtable || jobs.size() > 3)) ||
+        (!refresh_gems && (!jobs.empty() || !addon_tick)))
         throw std::invalid_argument("Incomplete local gem refresh profile");
     for (const auto &j : jobs)
         if (!j.meta || !j.data_meta || !j.route || !j.original || !j.accessor ||
@@ -3068,6 +3093,24 @@ std::vector<unsigned char> gem_refresh_stub(const GemRefreshProbe &p,
     const auto busy = branch(0x85);
     if (addon_tick)
         call(addon_tick); // AP UI, DeathLink and movement work on the engine callback thread
+    const auto epilogue = [&]
+    {
+        const auto release = c.size();
+        emit({0xc6, 0x43, 20, 0});
+        const auto finish = c.size();
+        for (unsigned i = 0; i < 6; ++i)
+            emit({0xf3, 0x0f, 0x6f, static_cast<unsigned char>(0x44 + i * 8), 0x24, static_cast<unsigned char>(32 + i * 16)});
+        emit({0x48, 0x81, 0xc4, 0xd0, 0, 0, 0, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5f, 0x5e, 0x5b,
+              0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, 0x9d, 0x48, 0x8b, 0xc1, 0xc3});
+        for (auto at : {disabled, busy})
+            bind(at, finish);
+        return release;
+    };
+    if (!refresh_gems)
+    {
+        epilogue();
+        return c;
+    }
     emit({0x48, 0x8b, 0x03, 0x48, 0x3b, 0x43, 8});
     const auto current = branch(0x84);
     emit({0x48, 0x89, 0x84, 0x24, 0x88, 0, 0, 0, 0xc7, 0x84, 0x24, 0x98, 0, 0, 0, 0, 0, 0, 0});
@@ -3254,15 +3297,7 @@ std::vector<unsigned char> gem_refresh_stub(const GemRefreshProbe &p,
     const auto ack = c.size();
     emit({0x8b, 0x84, 0x24, 0x98, 0, 0, 0, 0x89, 0x43, 16,
           0x48, 0x8b, 0x84, 0x24, 0x88, 0, 0, 0, 0x48, 0x89, 0x43, 8});
-    const auto release = c.size();
-    emit({0xc6, 0x43, 20, 0});
-    const auto finish = c.size();
-    for (unsigned i = 0; i < 6; ++i)
-        emit({0xf3, 0x0f, 0x6f, static_cast<unsigned char>(0x44 + i * 8), 0x24, static_cast<unsigned char>(32 + i * 16)});
-    emit({0x48, 0x81, 0xc4, 0xd0, 0, 0, 0, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5f, 0x5e, 0x5b,
-          0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, 0x9d, 0x48, 0x8b, 0xc1, 0xc3});
-    for (auto at : {disabled, busy})
-        bind(at, finish);
+    const auto release = epilogue();
     for (auto at : {current, no_context, no_manager, bad_campaign})
         bind(at, release);
     bind(no_colors, ack);
@@ -3423,6 +3458,42 @@ std::vector<unsigned char> c3_platform_event_copy(const C3ButtonEventProbe &butt
 
 std::uintptr_t nst_module_base(HANDLE process) { return module_base(process); }
 
+std::array<std::uintptr_t, 5> read_character_variables(HANDLE process, std::uintptr_t base)
+{
+    const auto context = value<std::uintptr_t>(read<8>(process, base + 0x1acbe40).data(), 0);
+    const auto scripts = script_registry(process, base, context);
+    const auto variable = [&](const char *graph, int offset, unsigned hash, const char *name) -> std::uintptr_t {
+        const auto found = scripts.find(graph);
+        if (found == scripts.end())
+            return 0;
+        const auto field = found->second + offset;
+        const auto raw = read<96>(process, field);
+        if (value<std::uintptr_t>(raw.data(), 0) != base + 0x17a46b8)
+            throw std::runtime_error("Unexpected character variable descriptor");
+        const auto handle_pointer = value<std::uintptr_t>(raw.data(), 88);
+        if (!handle_pointer)
+            return 0;
+        const auto handle = read<48>(process, handle_pointer);
+        if ((value<unsigned>(handle.data(), 0) & 0xf0000000) != 0x40000000 ||
+            value<unsigned>(handle.data(), 16) != hash || value<unsigned>(handle.data(), 32) != 0x4a98ee98 ||
+            metadata_name(process, value<std::uintptr_t>(handle.data(), 8)) != name ||
+            metadata_name(process, value<std::uintptr_t>(handle.data(), 24)) != "gamevariables")
+            throw std::runtime_error("Unexpected character game variable");
+        const auto pointer = value<std::uintptr_t>(handle.data(), 40);
+        if (!pointer)
+            return 0;
+        if (value<std::uintptr_t>(read<8>(process, pointer).data(), 0) != base + 0x155ebf0)
+            throw std::runtime_error("Character variable is not a CGameBoolVariable");
+        return pointer;
+    };
+    constexpr auto manager = "Scripts.Graph.Crash_Coco_Manager";
+    return {variable("Scripts.Graph.common_Hub_CocoSecret_Unlockable", 97580 - 99012, 0xd69a91b0, "CocoUnlocked"),
+            variable(manager, 70940 - 85188, 0x138a42c8, "CocoUnlockedC1"),
+            variable(manager, 71476 - 85188, 0x168a4781, "CocoUnlockedC2"),
+            variable(manager, 70684 - 85188, 0x158a45ee, "CocoUnlockedC3"),
+            variable(manager, 71196 - 85188, 0xbe01d26f, "CocoSwappingEnabled")};
+}
+
 std::uintptr_t probe_secret_variable(HANDLE process, const std::array<unsigned char, 48> &handle)
 {
     const auto base = module_base(process);
@@ -3449,10 +3520,9 @@ bool c1_entrance_progression_valid(const std::string &level, int index)
     return level == "L128" ? index == -1 : index >= 0 && index <= 34;
 }
 
-std::vector<ZoneRecord> read_zone_registry(HANDLE process)
+std::vector<ZoneRecord> read_zone_registry(HANDLE process, std::uintptr_t base)
 {
     // zone manager global -> list at +40 , list count/capacity at +16/+20 , elements at +32
-    const auto base = module_base(process);
     const auto manager = value<std::uintptr_t>(read<8>(process, base + 0x1a5b690).data(), 0);
     const auto list = read<40>(process, value<std::uintptr_t>(read<48>(process, manager).data(), 40));
     const auto count = value<unsigned>(list.data(), 16), capacity = value<unsigned>(list.data(), 20);
@@ -3476,6 +3546,12 @@ std::vector<ZoneRecord> read_zone_registry(HANDLE process)
         if (debug.size() < offset + 4 || debug[5] < '1' || debug[5] > '3' || debug[6] != '/' ||
             value<unsigned>(zone.data(), 120) != static_cast<unsigned>(debug[5] - '1' + 7))
             throw std::runtime_error("Engine zone campaign metadata differs");
+        if ((path == c2_normal_outro_path && debug == c2_normal_outro_debug) ||
+            (path == c2_secret_outro_path && debug == c2_secret_outro_debug))
+        {
+            result.push_back({{}, path, address});
+            continue;
+        }
         auto key = debug.substr(offset, 4);
         if ((key[0] != 'l' && key[0] != 'b') || key[1] != debug[5] ||
             key[2] < '0' || key[2] > '9' || key[3] < '0' || key[3] > '9')
@@ -3498,13 +3574,321 @@ std::vector<EntranceAnchor> entrance_anchors()
         result.push_back(entrance);
     };
     for (const auto &spot : c1_spots)
-        if (std::string(spot.key) != "L127")
-            add("L100", spot.key, spot.position);
+        add("L100", spot.key, spot.position);
     for (const auto &portal : portals)
         add("L200", portal.level, portal.position);
     for (const auto &button : c3_buttons)
         add("L300", button.key, button.position);
     return result;
+}
+
+unsigned c1_hub_island(std::uintptr_t context)
+{
+    using namespace ingame::engine_memory;
+    constexpr char graph[] = "Scripts.Graph.common_Crash1_Hub_Manager";
+    const auto is_manager = [&](Address instance) {
+        const auto meta = value<Address>(instance + 56);
+        return typed(instance, 0x13bbbd0) && typed(meta, 0x1745d78) &&
+               value<unsigned short>(meta + 90) >= 212 && string(value<Address>(meta + 16)) == graph;
+    };
+    static thread_local Address cached_context = 0, manager = 0;
+    static thread_local std::uint64_t next_lookup = 0;
+    if (cached_context != context)
+    {
+        cached_context = context;
+        manager = 0;
+        next_lookup = 0;
+    }
+    const auto now = GetTickCount64();
+    if (!is_manager(manager) && now >= next_lookup)
+    {
+        manager = 0;
+        next_lookup = now + 250;
+        const auto table = value<Address>(context + 120);
+        constexpr auto mask = 0xfffffffffffffULL;
+        const auto size = value<std::uint64_t>(table + 16) & mask;
+        const auto keys = value<Address>(table + 40), lists = value<Address>(table + 24);
+        if (context && keys && lists && size <= 65536 * 8 && size % 8 == 0 &&
+            size == (value<std::uint64_t>(table + 32) & mask))
+            for (unsigned i = 0; i < size / 8 && !manager; ++i)
+            {
+                const auto key = value<Address>(keys + i * 8);
+                const auto name = string(value<Address>(key + 16));
+                if (name == graph || name == "CVscComponent")
+                    for (const auto instance : list(value<Address>(lists + i * 8), 512))
+                        if (is_manager(instance))
+                        {
+                            manager = instance;
+                            break;
+                        }
+            }
+    }
+    int index = -1;
+    return is_manager(manager) && value<unsigned char>(manager + 70) &&
+                   read(manager + 192, index) && index >= 0 && index < 3
+               ? static_cast<unsigned>(index + 1) : 0;
+}
+
+
+namespace
+{
+    const std::array<float, 2> c3_hub_center{
+        value<float>(c3_platforms[0].position.data(), 0), value<float>(c3_platforms[0].position.data(), 4)};
+}
+
+std::optional<std::array<std::array<float, 3>, 5>> c3_pathway_labels(const SceneView &scene)
+{
+    const auto &[x, y, z] = scene.player_position;
+    const auto &[center_x, center_y] = c3_hub_center;
+    if (!scene.player_active || !(std::abs(z) < 600) || !(std::hypot(x - center_x, y - center_y) <= 500))
+        return std::nullopt;
+    static const auto anchors = [] {
+        std::array<std::array<float, 3>, 5> result{};
+        const auto &[center_x, center_y] = c3_hub_center;
+        // the five boss buttons mark the centerlines of their respective pathways
+        for (unsigned i = 0; i < result.size(); ++i)
+        {
+            const auto &button = c3_buttons[i].position;
+            const auto dx = value<float>(button.data(), 0) - center_x;
+            const auto dy = value<float>(button.data(), 4) - center_y;
+            const auto distance = 700 / std::hypot(dx, dy);
+            result[i] = {center_x + dx * distance, center_y + dy * distance, 100};
+        }
+        return result;
+    }();
+    return anchors;
+}
+
+std::vector<HubAreaAnchor> c3_lift_labels(const SceneView &scene)
+{
+    if (!scene.player_active || !(std::abs(scene.player_position[2]) < 600))
+        return {};
+    const auto &[x, y, z] = scene.player_position;
+    const auto &[center_x, center_y] = c3_hub_center;
+    const bool central = std::hypot(x - center_x, y - center_y) <= 500;
+    // same stationary lift endpoints used by the current-area subtotal
+    const std::array<HubAreaAnchor, 2> anchors{{
+        {secret_warp_room, {center_x, center_y, 100}},
+        {future_tense_platform, {83413.0f, -17295.8f, 100}}}};
+    std::vector<HubAreaAnchor> result;
+    for (const auto &anchor : anchors)
+        if (central || std::hypot(x - anchor.position[0], y - anchor.position[1]) <= 500)
+            result.push_back(anchor);
+    return result;
+}
+
+unsigned current_hub_area(unsigned campaign, const SceneView &scene)
+{
+    if (!scene.player_active)
+        return 0;
+    if (campaign == 1)
+        return scene.c1_island <= 3 ? scene.c1_island : 0;
+    const auto &[x, y, z] = scene.player_position;
+    if (campaign == 2)
+    {
+        for (unsigned i = 0; i < lifts.size(); ++i)
+            if (std::abs(z - value<float>(lifts[i].position.data(), 8)) < 1000)
+                return i + 1;
+        return std::abs(z - value<float>(portals.back().position.data(), 8)) < 1000 ? secret_warp_room : 0;
+    }
+    if (campaign != 3)
+        return 0;
+
+    const auto within_radius = [&](float anchor_x, float anchor_y, float radius) {
+        const auto dx = x - anchor_x, dy = y - anchor_y;
+        return dx * dx + dy * dy <= radius * radius;
+    };
+    if (std::abs(z + 2920) < 600)
+    {
+        if (within_radius(81375.6f, -16200.8f, 1400))
+            return future_tense_platform;
+        return within_radius(77348.3f, -16299.6f, 1700) ? secret_warp_room : 0;
+    }
+    if (std::abs(z) >= 600)
+        return 0;
+
+    const auto &[center_x, center_y] = c3_hub_center;
+    // main hub endpoints of the Future Tense lift and the original Secret Warp Room lift
+    if (within_radius(83413.0f, -17295.8f, 350))
+        return future_tense_platform;
+    if (within_radius(center_x, center_y, 350))
+        return secret_warp_room;
+
+    const auto dx = x - center_x, dy = y - center_y;
+    // the five boss buttons mark the centerlines of their respective pathways
+    for (unsigned i = 0; i < 5; ++i)
+    {
+        const auto bx = value<float>(c3_buttons[i].position.data(), 0) - center_x;
+        const auto by = value<float>(c3_buttons[i].position.data(), 4) - center_y;
+        const auto along = dx * bx + dy * by;
+        if (along >= 500 * std::hypot(bx, by) && std::abs(dx * by - dy * bx) <= along * 0.5f)
+            return i + 1;
+    }
+    return 0;
+}
+
+std::uintptr_t ending_graph_metadata(HANDLE process, std::uintptr_t base, const char *name)
+{
+    const auto context = value<std::uintptr_t>(read<8>(process, base + 0x1acbe40).data(), 0);
+    const auto registry = script_registry(process, base, context);
+    const auto graph = registry.find(name);
+    return graph == registry.end() ? 0 : graph->second;
+}
+
+namespace
+{
+    constexpr const char *secret_ending_movies[]{"Crash1_Outro_Cinematic", "Crash2_Outro100_Cinematic", "Crash3_Outro100_Cinematic"};
+    unsigned secret_ending_zone(std::string_view zone)
+    {
+        if (zone.substr(0, 5) == "maps/")
+            zone.remove_prefix(5);
+        if (zone.size() >= 4 && zone.substr(zone.size() - 4) == ".igz")
+            zone.remove_suffix(4);
+        if (zone == "crash1/c1_outro100/c1_outro100")
+            return 1;
+        if (zone == c2_secret_outro_path)
+            return 2;
+        if (zone == "crash3/bosses/b305_neocortex/b305_neocortex")
+            return 3;
+        return 0;
+    }
+
+    ingame::FunctionHook ending_start_hook;
+    // low bits identify the armed campaign and whether its movie started
+    std::atomic<unsigned> ending_watch{0};
+    constexpr unsigned ending_campaign_mask = 3, ending_started_bit = 4, ending_watch_mask = 7;
+
+    void ending_start_callback(std::uintptr_t stage)
+    {
+        auto watched = ending_watch.load();
+        reinterpret_cast<void (*)(std::uintptr_t)>(ending_start_hook.original)(stage);
+        const auto campaign = watched & ending_campaign_mask;
+        if (campaign && !(watched & ending_started_bit) &&
+            secret_ending_started_at(GetCurrentProcess(), ingame::engine_memory::base(), stage) == campaign)
+            ending_watch.compare_exchange_strong(watched, watched | ending_started_bit);
+    }
+
+    struct CutsceneList
+    {
+        std::uintptr_t address = 0;
+        std::array<unsigned char, 40> header{};
+        std::vector<std::uintptr_t> entries;
+    };
+
+    CutsceneList cutscene_list(HANDLE process, std::uintptr_t base, std::uintptr_t address, unsigned limit = 4096)
+    {
+        if (!address)
+            throw std::runtime_error("Missing cutscene list");
+        CutsceneList result{address, read<40>(process, address), {}};
+        const auto count = value<unsigned>(result.header.data(), 16);
+        const auto capacity = value<unsigned>(result.header.data(), 20);
+        const auto data = value<std::uintptr_t>(result.header.data(), 32);
+        if (value<std::uintptr_t>(result.header.data(), 0) != base + 0x140fa78 ||
+            count > capacity || count > limit || capacity > 4096 || (count && !data))
+            throw std::runtime_error("Invalid cutscene list");
+        result.entries.resize(count);
+        SIZE_T copied = 0;
+        if (count && (!ReadProcessMemory(process, reinterpret_cast<void *>(data), result.entries.data(), count * 8, &copied) ||
+                      copied != count * 8))
+            throw std::runtime_error("Cannot read cutscene list");
+        return result;
+    }
+
+    bool secret_ending_playing(HANDLE process, std::uintptr_t base, const char *movie)
+    {
+        try
+        {
+            // CCutsceneManager::isPlaying uses updating stages with state 3
+            // Preparation uses state 2, loading either outro must not count as starting the ending
+            const auto manager = value<std::uintptr_t>(read<8>(process, base + 0x1a61cf8).data(), 0);
+            if (!manager)
+                return false;
+            const auto raw_manager = read<32>(process, manager);
+            if (value<std::uintptr_t>(raw_manager.data(), 0) != base + 0x140afb8)
+                return false;
+            const auto updating = cutscene_list(process, base, value<std::uintptr_t>(raw_manager.data(), 16), 64);
+            if (updating.entries.empty())
+                return false;
+            const auto loaded = cutscene_list(process, base, value<std::uintptr_t>(raw_manager.data(), 24));
+            for (const auto stage : updating.entries)
+            {
+                if (!stage || std::find(loaded.entries.begin(), loaded.entries.end(), stage) == loaded.entries.end())
+                    continue;
+                const auto raw = read<84>(process, stage);
+                const auto name = value<std::uintptr_t>(raw.data(), 56);
+                if (value<std::uintptr_t>(raw.data(), 0) != base + 0x140f9d8 ||
+                    !value<std::uintptr_t>(raw.data(), 16) || value<unsigned>(raw.data(), 80) != 3 || !name ||
+                    metadata_name(process, name) != movie)
+                    continue;
+                const auto current = read<84>(process, stage);
+                const auto updating_now = cutscene_list(process, base, updating.address, 64);
+                const auto loaded_now = cutscene_list(process, base, loaded.address);
+                return value<std::uintptr_t>(current.data(), 0) == value<std::uintptr_t>(raw.data(), 0) &&
+                       value<std::uintptr_t>(current.data(), 16) == value<std::uintptr_t>(raw.data(), 16) &&
+                       value<std::uintptr_t>(current.data(), 56) == name && value<unsigned>(current.data(), 80) == 3 &&
+                       metadata_name(process, name) == movie &&
+                       updating_now.header == updating.header && updating_now.entries == updating.entries &&
+                       loaded_now.header == loaded.header && loaded_now.entries == loaded.entries &&
+                       read<32>(process, manager) == raw_manager &&
+                       value<std::uintptr_t>(read<8>(process, base + 0x1a61cf8).data(), 0) == manager;
+            }
+        }
+        catch (const std::exception &)
+        {
+            // this observer can race cinematic creation or teardown
+        }
+        return false;
+    }
+}
+
+unsigned secret_ending_started_at(HANDLE process, std::uintptr_t base, std::uintptr_t stage)
+{
+    try
+    {
+        const auto raw = read<84>(process, stage);
+        if (value<std::uintptr_t>(raw.data(), 0) != base + 0x140f9d8 ||
+            !value<std::uintptr_t>(raw.data(), 16) || value<unsigned>(raw.data(), 80) != 3)
+            return 0;
+        const auto world = value<std::uintptr_t>(read<8>(process, base + 0x1a64690).data(), 0);
+        if (!world)
+            return 0;
+        const auto name = value<std::uintptr_t>(read<8>(process, world + 184).data(), 0);
+        auto zone = metadata_name(process, name);
+        std::transform(zone.begin(), zone.end(), zone.begin(), [](unsigned char c) { return std::tolower(c); });
+        const auto campaign = secret_ending_zone(zone);
+        if (campaign && metadata_name(process, value<std::uintptr_t>(raw.data(), 56)) == secret_ending_movies[campaign - 1] &&
+            value<std::uintptr_t>(read<8>(process, base + 0x1a64690).data(), 0) == world &&
+            value<std::uintptr_t>(read<8>(process, world + 184).data(), 0) == name)
+            return campaign;
+    }
+    catch (const std::exception &)
+    {
+        // stage or zone may unload while the game is leaving the cinematic
+    }
+    return 0;
+}
+
+void watch_secret_ending_start(unsigned campaign)
+{
+    if (campaign && !ending_start_hook.installed)
+        // CCutsceneStage's native start routine enters playback state 3 before returning
+        ending_start_hook.attach(0x11f100, {0x40, 0x55, 0x53, 0x57, 0x41, 0x57, 0x48, 0x8d, 0x6c, 0x24, 0xc1,
+                                            0x48, 0x81, 0xec, 0x88, 0, 0, 0},
+                                 reinterpret_cast<std::uintptr_t>(&ending_start_callback));
+    const auto watched = ending_watch.load();
+    if ((watched & ending_campaign_mask) != campaign)
+        ending_watch.store(((watched & ~ending_watch_mask) + 8) | campaign);
+}
+
+bool secret_ending_started(unsigned campaign)
+{
+    return campaign && (ending_watch.load() & ending_watch_mask) == (campaign | ending_started_bit);
+}
+
+void restore_secret_ending_watch()
+{
+    watch_secret_ending_start(0);
+    ending_start_hook.restore();
 }
 
 ActiveZone read_active_zone(HANDLE process, std::uintptr_t base)
@@ -3540,10 +3924,12 @@ ActiveZone read_active_zone(HANDLE process, std::uintptr_t base)
     if (normalized.rfind("maps/", 0) == 0)
         normalized.erase(0, 5);
     const auto kind = value<unsigned>(info.data(), 120);
-    if (kind < 7 || kind > 9 || normalized.size() < 7 || normalized.rfind("crash", 0) != 0 || normalized[6] != '/' ||
-        normalized[5] != '1' + kind - 7)
+    const auto ending = secret_ending_zone(normalized);
+    const auto dedicated_outro = ending == 3 ? 0 : ending;
+    if (!dedicated_outro && (kind < 7 || kind > 9 || normalized.size() < 7 || normalized.rfind("crash", 0) != 0 ||
+        normalized[6] != '/' || normalized[5] != '1' + kind - 7))
         return {};
-    result.campaign = kind - 6;
+    result.campaign = dedicated_outro ? dedicated_outro : kind - 6;
     const auto offset = normalized.compare(7, 7, "bosses/") == 0 ? 14u : 7u;
     const auto folder = normalized.substr(offset, normalized.find('/', offset) - offset);
     if (folder.size() >= 4 && (folder[0] == 'l' || folder[0] == 'b') && folder[1] == normalized[5] &&
@@ -3555,6 +3941,8 @@ ActiveZone read_active_zone(HANDLE process, std::uintptr_t base)
     }
     if (folder == "l" + std::to_string(result.campaign) + "00_hub")
         result.hub = result.campaign;
+    if (ending && secret_ending_playing(process, base, secret_ending_movies[ending - 1]))
+        result.secret_ending = ending;
     result.entity_context = value<std::uintptr_t>(read<8>(process, base + 0x1ac1dd8).data(), 0);
     result.script_context = value<std::uintptr_t>(read<8>(process, base + 0x1acbe40).data(), 0);
     // the getter refreshes this cache when CWorld's active name changes, can be stale.

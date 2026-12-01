@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <json/json.h>
@@ -29,6 +30,11 @@ namespace ingame
     {
         return spec.masks[0] | spec.masks[1] | spec.masks[2] | spec.masks[3];
     }
+    inline unsigned key_pickup_mask(const std::string &level)
+    {
+        // both key graphs pass 0x400 to addZoneCollectiblePending_VSC
+        return level == "L115" || level == "L124" ? 0x400u : 0u;
+    }
     inline unsigned collectible_bits(const CollectibleSpec &spec)
     {
         const auto mask = collectible_mask(spec);
@@ -49,9 +55,16 @@ namespace ingame
                                                                      : 4);
     }
     struct Collectible;
-    std::vector<Collectible> collectible_configuration(const Json::Value &slot, const std::set<std::string> &levels,
+    std::vector<Collectible> collectible_configuration(const Json::Value &slot, const Json::Value &checks, const std::set<std::string> &levels,
                                                        const std::vector<std::pair<std::int64_t, int>> &received, const std::set<std::int64_t> &local,
                                                        const std::set<std::int64_t> &checked);
     std::int64_t local_collectible_item(const Json::Value &slot, std::int64_t location);
     bool colored_gem_item(std::int64_t item);
+    enum class RewardKind { Gems, Relics, Crystals };
+    std::set<std::int64_t> reward_items(unsigned campaign, RewardKind kind,
+                                       const std::set<std::string> &levels = {}, bool original = false);
+    unsigned owned_rewards(const std::set<std::int64_t> &rewards, const std::set<std::int64_t> &owned);
+    std::set<std::int64_t> owned_items(const std::vector<std::pair<std::int64_t, int>> &items);
+    using CampaignInventory = std::array<std::array<std::string, 3>, 3>;
+    CampaignInventory campaign_inventory(const std::set<std::int64_t> &owned);
 }

@@ -42,6 +42,8 @@ namespace
             result.emplace_back(level, "crystal");
         if (record.relic)
             result.emplace_back(level, "relic");
+        if (record.collectibles & ingame::key_pickup_mask(level))
+            result.emplace_back(level, "key");
         return result;
     }
 
@@ -66,6 +68,54 @@ namespace
     }
 
 } // namespace
+void ClientRuntime::queue_collectible_checks(const ClientTick &tick, const std::vector<ingame::CollectibleObservation> &observations)
+{
+    if (!tick.room_ready)
+        return;
+    std::set<std::int64_t> earned;
+    for (const auto &observed : observations)
+    {
+        const auto spec = ingame::collectible_spec(observed.key);
+        if (!spec || !tick.levels.count(spec->key))
+            continue;
+        if (observed.mask & ingame::key_pickup_mask(spec->key))
+        {
+            const auto key = tick.checks.find({spec->key, "key"});
+            if (key != tick.checks.end())
+                earned.insert(key->second);
+        }
+        for (unsigned i = 0; i < 4; ++i)
+            if (spec->items[i] && (observed.mask & spec->masks[i]))
+            {
+                const auto id = ingame::collectible_location(*spec, i);
+                const auto found = tick.checks.find({spec->key, ingame::collectible_events[i]});
+                if (found != tick.checks.end() && found->second == id)
+                {
+                    earned.insert(id);
+                }
+                else if (session.slot_data()["local_reward_sources"].isMember(std::to_string(id)))
+                    session.observe_collectible(id);
+            }
+    }
+    for (auto id : session.queue(earned))
+        std::cout << "AP collectible check earned: " << id << '\n';
+}
+
+bool ClientRuntime::record_secret_ending(const ClientTick &tick, unsigned campaign)
+{
+    if (!campaign || !tick.room_ready || !tick.seed_matches || !seed || seed->goals.ending_campaign != campaign ||
+        !seed->goals.requires_ending_scene() || session.ending_seen(campaign))
+        return false;
+    if (campaign == 1)
+    {
+        if (!ending_items_ready(seed->goals, tick.items))
+            return false;
+        session.queue({tick.checks.at({"L127", "clear"})});
+    }
+    session.record_ending(campaign);
+    return true;
+}
+
 void ClientRuntime::update_saves(ClientTick &tick)
 {
     tick.seed_matches = tick.room_ready && (!bound_saves.empty() || (cloud && cloud->ready()));
@@ -104,7 +154,13 @@ void ClientRuntime::update_saves(ClientTick &tick)
                     AP_SendItem(id);
     }
 
-    std::set<std::int64_t> save_checks;
+    std::set<std::int64_t> live_clear_checks;
+    if (tick.seed_matches)
+        for (const auto &level : tick.live_clears.levels)
+            if (const auto check = tick.checks.find({level, "clear"}); check != tick.checks.end())
+                live_clear_checks.insert(check->second);
+    auto earned_checks = live_clear_checks;
+    save_probe::C2SecretExits c2_exits;
     if (!save_dir.empty() && std::filesystem::exists(save_dir))
     {
         try
@@ -118,10 +174,15 @@ void ClientRuntime::update_saves(ClientTick &tick)
                     continue;
                 try
                 {
-                    auto current = save_probe::zones(save_probe::read_file(entry.path()));
                     const bool room_save = (seed ? seed->shuffle : 0) == 2 &&
                                            std::any_of(bound_saves.begin(), bound_saves.end(),
                                                        [&](const auto &bound) { return bound.second == slot; });
+                    const auto c2_save = bound_saves.find('2');
+                    const bool read_exits = tick.seed_matches && seed && seed->goals.requires_c2_secret_exits() &&
+                                            (room_save || (c2_save != bound_saves.end() && c2_save->second == slot));
+                    save_probe::C2SecretExits discovered;
+                    auto current = save_probe::zones(save_probe::read_file(entry.path()), read_exits ? &discovered : nullptr);
+                    c2_exits |= discovered;
                     if (tick.seed_matches)
                     {
                         for (const auto &[campaign, bound_slot] : bound_saves)
@@ -183,7 +244,7 @@ void ClientRuntime::update_saves(ClientTick &tick)
                                 if (tick.seed_matches &&
                                     (room_save || (bound != bound_saves.end() && bound->second == slot)))
                                 {
-                                    save_checks.insert(found->second);
+                                    earned_checks.insert(found->second);
                                 }
                                 else if (displayed_candidates[slot].insert(found->second).second)
                                 {
@@ -218,10 +279,10 @@ void ClientRuntime::update_saves(ClientTick &tick)
     }
     try
     {
-        if (!save_checks.empty())
-            for (auto id : session.queue(save_checks))
+        if (!earned_checks.empty())
+            for (auto id : session.queue(earned_checks))
             {
-                std::cout << "AP save check earned: " << id << '\n';
+                std::cout << (live_clear_checks.count(id) ? "AP native clear earned: " : "AP save check earned: ") << id << '\n';
                 if (tick.online && submitted_checks.insert(id).second)
                     AP_SendItem(id);
             }
@@ -232,6 +293,7 @@ void ClientRuntime::update_saves(ClientTick &tick)
             std::cerr << "Save check persistence: " << error.what() << std::endl;
         previous_save_errors["persistence"] = error.what();
     }
+    tick.c2_exits = c2_exits;
     const auto *goals = tick.room_ready && seed ? &seed->goals : nullptr;
     if (!tick.seed_matches || !goals)
     {
@@ -241,7 +303,22 @@ void ClientRuntime::update_saves(ClientTick &tick)
     std::string goal_hud;
     if (goals && tick.seed_matches)
     {
-        if (goals->type != "cortex" && goals->type != "all_bosses" && goals->type != "cortex_last" && goals->type != "cortex_requirements")
+        const bool ending_seen = goals->requires_ending_scene() && session.ending_seen(goals->ending_campaign);
+        if (goals->ending_campaign)
+        {
+            const auto target = goals->ending_campaign == 1 ? 20u : goals->ending_rewards.size();
+            const auto owned = goal_progress(*goals, completed_levels, tick.checks, tick.checked, tick.items);
+            const bool secret_exits = goals->requires_c2_secret_exits();
+            goal_hud = (secret_exits ? "" : "Secret ending: ") +
+                       std::to_string(std::min<std::size_t>(owned, target)) + '/' + std::to_string(target) +
+                       (goals->ending_campaign == 1 ? " gems" : " collectibles");
+            if (secret_exits)
+                goal_hud += " | " + std::to_string(c2_exits.count()) + '/' + std::to_string(c2_exits.size()) + " secret exits";
+            if (goals->requires_ending_scene() && !ending_seen &&
+                goals_complete(*goals, completed_levels, tick.checks, tick.checked, tick.items, c2_exits, true))
+                goal_hud += "\nWatch the secret ending";
+        }
+        else if (goals->type != "cortex" && goals->type != "all_bosses" && goals->type != "cortex_last" && goals->type != "cortex_requirements")
         {
             const auto count = goal_progress(*goals, completed_levels, tick.checks, tick.checked, tick.items);
             if (goals->type == "token_hunt")
@@ -260,12 +337,28 @@ void ClientRuntime::update_saves(ClientTick &tick)
         if (goals->type == "cortex_requirements")
         {
             for (const auto &[kind, target] : goals->requirements)
-                goal_hud += std::string(kind == "token_hunt" ? " | Tokens:" : " | Clears:") +
+                goal_hud += std::string(kind == "token_hunt" ? " | Tokens:" : " | Exits:") +
                             std::to_string(requirement_progress(seed->rules, kind, tick.items, tick.checked)) + '/' +
                             std::to_string(target);
             if (previous_goal_progress['G'] != goal_hud)
                 print_console("AP goal: " + goal_hud + ". All unlock requirements are required before Cortex.", false);
             previous_goal_progress['G'] = goal_hud;
+        }
+        if (!seed->rules.gate_crystals[1].empty() || !seed->rules.gate_crystals[2].empty())
+        {
+            const auto owned = ingame::owned_items(tick.items);
+            for (const auto *boss : {"B205", "B305"})
+            {
+                if (!goals->levels.count(boss))
+                    continue;
+                const auto crystals = boss_crystal_progress(seed->rules, boss, owned);
+                if (!crystals.required)
+                    continue;
+                if (!goal_hud.empty())
+                    goal_hud += '\n';
+                goal_hud += std::string("Crash ") + boss[1] + " Cortex crystals: " +
+                            std::to_string(crystals.owned) + '/' + std::to_string(crystals.required);
+            }
         }
         for (char campaign = '1'; campaign <= '3'; ++campaign)
         {
@@ -282,14 +375,14 @@ void ClientRuntime::update_saves(ClientTick &tick)
                 continue;
             const auto bound = bound_saves.find(campaign);
             const auto progress = std::to_string(cleared) + '/' + std::to_string(total) +
-                                  " goal bosses cleared and acknowledged" +
+                                  (goals->ending_campaign == 1 ? " Great Hall clears acknowledged" : " goal bosses cleared and acknowledged") +
                                   (bound == bound_saves.end() ? ". Campaign save is not bound" : "");
             if (previous_goal_progress[campaign] != progress)
                 print_console(std::string("Crash ") + campaign + " goal: " + progress, false);
             previous_goal_progress[campaign] = progress;
         }
         if (tick.online && !goal_sent &&
-            goals_complete(*goals, completed_levels, tick.checks, tick.checked, tick.items))
+            goals_complete(*goals, completed_levels, tick.checks, tick.checked, tick.items, c2_exits, ending_seen))
         {
             AP_StoryComplete();
             goal_sent = true;

@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 extern "C" bool NST_PrepareRenderer();
@@ -23,7 +24,7 @@ namespace
     class DebugLog : public std::streambuf
     {
         std::ofstream file;
-        HANDLE console;
+        HANDLE console = nullptr;
         std::mutex mutex;
         std::streamsize xsputn(const char *text, std::streamsize count) override
         {
@@ -52,11 +53,12 @@ namespace
         }
 
     public:
-        DebugLog(const std::filesystem::path &path, HANDLE output) : file(path, std::ios::app), console(output)
+        explicit DebugLog(const std::filesystem::path &path) : file(path, std::ios::app)
         {
             if (!file)
                 throw std::runtime_error("Cannot open AP runtime log");
         }
+        void attach_console(HANDLE output) { console = output; }
     };
     DebugLog *log_file = nullptr;
     HANDLE debug_console()
@@ -97,7 +99,12 @@ namespace
     {
         try
         {
-            nst_client_main(address, slot);
+            bool fresh_profile = false;
+            auto password = standalone::restart_password(address + '\n' + slot, fresh_profile);
+            if (!password)
+                if (const auto configured = std::getenv("CRASH_NST_AP_PASSWORD"))
+                    password = configured;
+            nst_client_main(address, slot, std::move(password).value_or(""), fresh_profile);
             std::cout << (bound ? "AP stopped. Close NST before reconnecting or changing slots." : "AP startup cancelled.") << std::endl;
         }
         catch (const std::exception &e)
@@ -182,22 +189,25 @@ extern "C" __declspec(dllexport) DWORD WINAPI NST_Bootstrap(void *callback)
         return 1;
     try
     {
-        wchar_t host[32768]{};
-        GetModuleFileNameW(nullptr, host, std::size(host));
-        if (!nst_verified_executable(host))
-            return 0;
-        if (!NST_PrepareRenderer())
-            throw std::runtime_error("Cannot capture NST's renderer creation before startup");
         wchar_t local[32768]{};
         const auto count = GetEnvironmentVariableW(L"LOCALAPPDATA", local, std::size(local));
         if (!count || count >= std::size(local))
             throw std::runtime_error("LOCALAPPDATA is unavailable");
         state = std::filesystem::path(local) / L"CrashNSTAP" / L"state";
         std::filesystem::create_directories(state / L"logs");
+        auto output = std::make_unique<DebugLog>(state / L"logs" / ("client-" + std::to_string(GetCurrentProcessId()) + ".log"));
+        std::ostream startup_log(output.get());
+        wchar_t host[32768]{};
+        const auto host_count = GetModuleFileNameW(nullptr, host, std::size(host));
+        const auto executable = host_count && host_count < std::size(host) ? std::filesystem::path(host) : std::filesystem::path{};
+        if (!nst_verify_executable(executable, startup_log))
+            return 0;
+        if (!NST_PrepareRenderer())
+            throw std::runtime_error("Cannot capture NST's renderer creation before startup");
         set_appdata = reinterpret_cast<Bind>(callback);
         if (!set_appdata)
             throw std::runtime_error("Missing startup save-path gate");
-        auto output = std::make_unique<DebugLog>(state / L"logs" / ("client-" + std::to_string(GetCurrentProcessId()) + ".log"), debug_console());
+        output->attach_console(debug_console());
         log_file = output.release();
         std::cout.rdbuf(log_file);
         std::cerr.rdbuf(log_file);

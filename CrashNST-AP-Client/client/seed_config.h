@@ -1,16 +1,31 @@
 #pragma once
 #include "check_progress.h"
+#include "character_options.h"
 #include "hub_access.h"
+#include "save_format.h"
 #include <json/json.h>
 
 inline constexpr int seed_protocol = 5;
+inline constexpr int collectible_seed_protocol = 6;
+inline constexpr int character_seed_protocol = 7;
+inline bool supported_seed_protocol(const Json::Value &value)
+{
+    return value.isInt() && value.asInt() >= seed_protocol && value.asInt() <= character_seed_protocol;
+}
 using CheckKey = std::pair<std::string, std::string>;
+Json::Value expand_checks(const Json::Value &slot);
 struct CampaignGoals
 {
     std::set<std::string> levels, regular_levels;
     std::string type = "cortex";
     unsigned required = 0;
     std::map<std::string, unsigned> requirements;
+    unsigned ending_campaign = 0;
+    std::set<std::int64_t> ending_rewards;
+    std::int64_t ending_hub_item = 0;
+    unsigned ending_hub_count = 0;
+    bool requires_c2_secret_exits() const { return ending_campaign == 2; }
+    bool requires_ending_scene() const { return ending_campaign != 0; }
 };
 struct SeedConfig
 {
@@ -20,6 +35,8 @@ struct SeedConfig
     std::map<std::string, std::string> placements;
     int shuffle = 0;
     bool hub_area_locks = false, level_access_locks = true;
+    Character starting_character = Character::vanilla;
+    bool shuffle_characters = false;
     CampaignGoals goals;
     CheckRules rules;
     std::map<std::string, unsigned> movement_styles;
@@ -35,6 +52,9 @@ bool hub_area_unlocked(const SeedConfig &seed, const std::vector<std::pair<std::
 unsigned goal_progress(const CampaignGoals &goals, const std::set<std::string> &completed,
                        const std::map<CheckKey, std::int64_t> &checks, const std::set<std::int64_t> &acknowledged,
                        const std::vector<std::pair<std::int64_t, int>> &received);
+bool ending_items_ready(const CampaignGoals &goals,
+                        const std::vector<std::pair<std::int64_t, int>> &received);
 bool goals_complete(const CampaignGoals &goals, const std::set<std::string> &completed,
                     const std::map<CheckKey, std::int64_t> &checks, const std::set<std::int64_t> &acknowledged,
-                    const std::vector<std::pair<std::int64_t, int>> &received);
+                    const std::vector<std::pair<std::int64_t, int>> &received,
+                    save_probe::C2SecretExits c2_exits = {}, bool ending_seen = false);

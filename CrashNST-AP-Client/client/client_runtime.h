@@ -3,6 +3,7 @@
 #include "cloud_saves.h"
 #include "console.h"
 #include "game_hooks.h"
+#include "game_pickups.h"
 #include "ingame_bridge.h"
 #include "seed_config.h"
 #include "session.h"
@@ -30,6 +31,8 @@ struct ClientTick
     bool online, room_valid = false, room_ready = false, box_checks = false, seed_matches = false;
     bool c1_active = false, c2_active = false, c3_active = false;
     std::set<std::int64_t> cleared;
+    save_probe::C2SecretExits c2_exits;
+    ingame::LevelClearObservations live_clears;
 };
 struct C3HubState
 {
@@ -41,7 +44,9 @@ struct C3HubState
 class ClientRuntime
 {
   public:
-    ClientRuntime(std::string server, std::string slot) : server(std::move(server)), slot(std::move(slot))
+    ClientRuntime(std::string server, std::string slot, std::string password = {}, bool fresh_profile = false)
+        : server(std::move(server)), slot(std::move(slot)), fresh_profile(fresh_profile),
+          connection_password(std::move(password))
     {
     }
     ~ClientRuntime()
@@ -54,6 +59,7 @@ class ClientRuntime
     std::string server, slot;
     const DWORD pid = GetCurrentProcessId();
     bool running = true;
+    bool fresh_profile;
     std::mutex state_mutex;
     std::deque<std::string> ap_packets;
     std::size_t ap_packet_bytes = 0;
@@ -67,14 +73,16 @@ class ClientRuntime
     std::optional<SeedConfig> seed;
     std::unique_ptr<CloudSaves> cloud;
     std::string observed_seed, session_error, startup_hook_error;
-    bool server_matches_session = false, session_failed = false;
+    bool server_matches_session = false, session_failed = false, room_identity_changed = false;
+    bool reconnect_requested = false;
     std::string session_profile = server + '\n' + slot;
 
     std::string staged_server = server, staged_slot = slot, connection_password;
+    bool password_edited = false;
     std::vector<std::string> c2_access_levels = c2_regular_levels;
     ingame::StartupConnection startup_connection;
     std::chrono::steady_clock::time_point transport_connected_at{};
-    bool popups_ready = false, receipt_history_ready = false;
+    bool popups_ready = false;
     std::map<int, std::string> player_aliases;
     std::vector<Json::Value> fresh_receipts;
     std::vector<Json::Value> deferred_receipts;
@@ -109,9 +117,10 @@ class ClientRuntime
     std::unique_ptr<BoxMarkers> box_markers;
     const std::filesystem::path display_file = standalone::state_directory() / "display.json";
     unsigned box_marker_mode = ingame::MarkersTint;
-    bool out_of_logic_markers = false;
+    bool out_of_logic_markers = false, privacy = true;
     unsigned deathlink_amnesty = 0, deathlink_skipped = 0;
     std::array<unsigned, 3> hub_label_distances = ingame::default_hub_distances;
+    unsigned hub_label_scale = ingame::default_hub_scale;
     float tint_opacity = ingame::default_tint_opacity;
 
     std::string marker_error;
@@ -129,9 +138,11 @@ class ClientRuntime
     std::chrono::steady_clock::time_point next_crate_probe = std::chrono::steady_clock::now();
     std::future<GemDiscovery> gem_discovery;
     std::map<std::string, std::unique_ptr<GemRouteAccess>> gem_access;
+    std::unique_ptr<GemRefreshAccess> game_tick;
     std::unique_ptr<GemRefreshAccess> gem_refresh;
     bool gem_refresh_pending = false;
-    std::string gem_error;
+    std::string gem_error, game_tick_error;
+    std::chrono::steady_clock::time_point next_game_tick_probe = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point next_gem_probe = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point next_gem_bootstrap = std::chrono::steady_clock::now();
     GemOwnership previous_gems{};
@@ -145,9 +156,12 @@ class ClientRuntime
     std::chrono::steady_clock::time_point next_gate_probe = std::chrono::steady_clock::now();
     std::uintptr_t zone_base = 0;
     ActiveZone previous_zone;
+    std::uintptr_t ending_route_meta = 0;
+    unsigned ending_route_campaign = 0;
+    EndingRoute applied_ending_route = EndingRoute::Vanilla;
     std::uint64_t zone_epoch = 0, gate_epoch = 0, c1_epoch = 0, c3_epoch = 0;
     bool rediscover_c2 = true, rediscover_c3 = true;
-    std::string zone_error;
+    std::string zone_error, ending_watch_error;
     std::string previous_gate_error;
     std::map<std::string, std::string> gate_errors;
     std::future<std::map<std::string, std::uintptr_t>> gate_discovery;
@@ -162,14 +176,19 @@ class ClientRuntime
     void receive_items(const Json::Value &message);
     void initialize_ap();
     void save_connection();
+    void restart_for_connection(bool fresh_profile);
     void print_console(const std::string &text, bool popup = true);
+    std::string connection_status(AP_ConnectionStatus status) const;
     int initialize();
     void handle_commands();
     void process_packets(AP_ConnectionStatus status);
+    void enable_live_notifications(AP_ConnectionStatus status, bool messages_drained);
     void update_bridge(AP_ConnectionStatus status);
     void update_routing(ClientTick &tick);
     void update_display(ClientTick &tick);
+    void queue_collectible_checks(const ClientTick &tick, const std::vector<ingame::CollectibleObservation> &observations);
     void update_saves(ClientTick &tick);
+    bool record_secret_ending(const ClientTick &tick, unsigned campaign);
     void update_zone(ClientTick &tick);
     void update_c2(ClientTick &tick);
     C3HubState update_c3_gates(ClientTick &tick);
@@ -177,7 +196,7 @@ class ClientRuntime
     void update_c3_access(ClientTick &tick, const C3HubState &hub);
     void update_ownership(ClientTick &tick);
     void log_status(ClientTick &tick);
-    void wait_for_commands();
+    void wait_for_commands(const ClientTick &tick);
     void drain_crates(ClientTick &tick);
     void finish();
 };

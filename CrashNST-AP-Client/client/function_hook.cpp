@@ -69,6 +69,26 @@ namespace ingame
             original = memory;
             patched = jump(callback, static_cast<unsigned>(before.size()));
         }
+        install();
+    }
+    void FunctionHook::replace(Address at, std::initializer_list<unsigned char> instructions, Address callback)
+    {
+        if (installed)
+            return;
+        if (instructions.size() < 14 || !callback)
+            throw std::runtime_error("Invalid complete game function replacement");
+        rva = at;
+        before = instructions;
+        std::vector<unsigned char> actual(before.size());
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void *>(base() + rva), actual.data(), actual.size(), &got) ||
+            got != actual.size() || actual != before)
+            throw FunctionHookNotReady("Game function differs from the verified build");
+        patched = jump(callback, static_cast<unsigned>(before.size()));
+        install();
+    }
+    void FunctionHook::install()
+    {
         try
         {
             write(before, patched);

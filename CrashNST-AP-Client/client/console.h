@@ -10,8 +10,11 @@ namespace ingame
                                       const std::vector<std::string> &items, const std::vector<std::string> &locations);
     std::vector<std::string> unpack_names(const Shared &state, unsigned begin, unsigned end);
     const std::vector<std::string> &commands();
+    bool server_input(const std::string &text);
+    std::string connection_header(const Shared &state, bool reveal_server);
     unsigned box_marker_mode(const std::string &name);
     unsigned hub_distance(const std::string &value);
+    unsigned hub_scale(const std::string &value);
     unsigned deathlink_amnesty(const std::string &value);
     inline bool deathlink_due(unsigned &skipped, unsigned amnesty, unsigned deaths)
     {

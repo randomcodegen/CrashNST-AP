@@ -251,7 +251,7 @@ namespace save_probe
         return data[accepted_at] != 0;
     }
 
-    Zones zones(const std::vector<std::uint8_t> &data)
+    Zones zones(const std::vector<std::uint8_t> &data, C2SecretExits *c2_exits)
     {
         // the summary's descriptor/name/value sections precede a length-prefixed table of zone path strings.
         if (data.size() < 512 || data.size() > max_size || u32(data, 0x30) != 3)
@@ -422,6 +422,30 @@ namespace save_probe
                 }
                 if (!result.empty())
                     throw std::logic_error("Ambiguous zone records");
+                if (c2_exits)
+                {
+                    // GameVariables hashes in the order Air Crash, Snow Go, Road to Ruin, Totally Bear, Totally Fly
+                    constexpr std::array<std::uint32_t, C2SecretExits{}.size()> exit_hashes{
+                        0xb180ee1d, 0xe367d697, 0xaead62ef, 0xf9bb6e7b, 0xa6b7b4e8};
+                    C2SecretExits seen, discovered;
+                    for (const auto &entry : entries)
+                    {
+                        if (entry.type != types[26] || u32(data, entry.at + 4) != 20 ||
+                            u32(data, entry.at + 16) != 0x4a98ee98)
+                            continue;
+                        const auto key = u32(data, entry.at + 12);
+                        const auto hash = std::find(exit_hashes.begin(), exit_hashes.end(), key);
+                        if (hash == exit_hashes.end())
+                            continue;
+                        const auto index = hash - exit_hashes.begin();
+                        const auto unlocked = data[entry.at + 8];
+                        if (seen.test(index) || unlocked > 1)
+                            throw std::runtime_error("Invalid Crash 2 secret-exit flag");
+                        seen.set(index);
+                        discovered.set(index, unlocked != 0);
+                    }
+                    *c2_exits = discovered;
+                }
                 result = std::move(current);
             }
             catch (const std::runtime_error &)

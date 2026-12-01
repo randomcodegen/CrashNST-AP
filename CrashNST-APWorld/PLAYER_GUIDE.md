@@ -7,23 +7,29 @@
 | F1 / Esc | Open / close the AP console |
 | Tab | Complete commands, `!hint` item names and `!hint_location` location names |
 | Page Up / Page Down, mouse wheel | Scroll console history |
-| F2 | Open / close unlocked entrances. 1/2/3 or Tab switches hub campaign |
+| F2 | Open / close unlocked entrances and campaign inventory. 1/2/3 or Tab switches hub campaign |
 | F7 | Toggle AP markers, labels and HUD |
 | F10 | Restore normal movement if you're stuck in Crashsanity |
 
 Console input supports Left/Right, Home/End, Shift selection and Ctrl+A/C/V.
+The AP console hides the server address and masks `/server` and `/port` input by default.  
+Use `/privacy on` or `/privacy off` to change it for this and future sessions.  
+`/status server` reveals the address above the console log until you close the console.  
 Automatic connection attempts stop after five failures.  
 Correct the connection settings and use `/connect` to start a fresh attempt.
 
-HUD counters use **`checked/in logic (total)`**. `C`, `P` and `R` show selected gem, power-crystal and relic checks.   
-Campaign totals appear in the game choose menu and on hub maps.  
-Approach an unlocked hub entrance to see its destination label and check counts.  
-`/hubdistance_c1`, `/hubdistance_c2` and `/hubdistance_c3` show each hub's label
-distance.   
-Add a number to change it in game units (default 250, maximum 100000).  
-Use 0 to hide that hub's labels.  
+The HUD and F2 tracker show **`checked/in logic (total)`**.  
+`C`, `G` and `R` show selected crystal, gem and relic checks, in that order.  
+Level counts also show `B` for selected Boxsanity checks and `E` for the level exit check.  
+  
+`/hubdistance` shows the current and default label distances for all three hubs.  
+Use`/hubdistance_c1`, `/hubdistance_c2` or `/hubdistance_c3` to see one hub's values.    
+The defaults are 110 in Crash 1, 600 in Crash 2, and 85 in Crash 3.  
 `/hubdistance 500` sets all three hubs to 500.  
 Settings are saved locally and restored next time.
+
+`/hubscale` shows the current size. Use `/hubscale 150` to enlarge panels and text in all three hubs.  
+Choose 50–200 percent (default 100).
 
 Useful local commands:
 
@@ -33,9 +39,10 @@ Useful local commands:
 /boxmarkers tint/bounds/off
 /tint_opacity 0.5
 /hubdistance 500
-/hubdistance_c1 1000
-/hubdistance_c2 250
-/hubdistance_c3 500
+/hubdistance_c1 110
+/hubdistance_c2 600
+/hubdistance_c3 85
+/hubscale 150
 /outoflogic on/off
 /deathlink_amnesty 5
 /disconnect
@@ -50,7 +57,7 @@ Chat and `!` commands go to the AP server.
 
 When item spoilers are enabled, the client scouts selected locations on connection without creating hints. Item flags are cached per seed and slot for offline play. Boxes use the normal marker color until their flags arrive.
 
-Press **F2** for unlocked entrances, grouped by physical hub campaign.
+Press **F2** for unlocked entrances and the owned crystals, gems, relics, colored gems and powers for each campaign.
 
 ## World options
 
@@ -59,11 +66,20 @@ Press **F2** for unlocked entrances, grouped by physical hub campaign.
 - `level_pool`: allowed levels under `crash_1`, `crash_2` and `crash_3`. Remove unwanted levels.
 - `starting_levels`: starting entrances per active hub, capped at the selected regular entrances. Fills the earliest available hub areas first. Later areas start unlocked only if the requested count needs them or the pool has no earlier entrances.
 - `level_shuffle`: `off`, `within_campaign` or `across_campaigns`. Across Campaigns can draw any pool level into any active hub. The other modes use only levels belonging to active hubs.
+- `starting_character`: `vanilla`, `crash`, or `coco`. Choosing Crash or Coco makes both characters available and selects your preference at startup unless you enable character shuffle. Stages that force a character use their usual character.
+- `shuffle_characters: true` starts with your chosen character and puts the other character in the item pool. A missing character locks its stages and hides their entrance labels. With `starting_character: vanilla`, shuffle starts with Crash. The lock follows the destination when levels are shuffled.
 - `boxsanity`: 0–100% of the boxes turn into ap locations. There are 5291 boxes across 85 stages.
 - `white_gem_checks`, `colored_gem_checks`, `crystal_checks`, `relic_checks`: percentages of collectible locations to select as AP checks. Unselected collectibles stay vanilla or are overwritten by collectible_rewards.
 - `collectible_rewards`: per-category `randomized`, `vanilla` or `precollected`. Randomized: Default shuffle behaviour. Vanilla: selected checks keep their normal items. Precollected: randomizes selected checks and gives the unselected collectibles from the start.
-- `goal`: `all_cortex`, `cortex_1`, `cortex_2`, `cortex_3`, `level_clears` or `token_hunt`. `goal_count` sets the level-clear target and is capped at the selected regular-level count.
+- `goal`: `all_cortex`, `cortex_1`, `cortex_2`, `cortex_3`, `level_clears`, `token_hunt` or one of the secret ending goals below.
+- `goal_count`: 1–85 distinct regular levels to clear, including secret stages. Applies when `level_clears` is the goal or a Cortex unlock requirement. The target is capped at the selected regular-level count. Set it to 85 to require every selected regular level.
 - `require_all_bosses`: `false` (default), `true`, or `cortex_last`. For Cortex goals, `true` requires every boss in the goal campaigns in any order. `cortex_last` also locks each goal campaign's Cortex until its other bosses are defeated.
+- `boss_crystal_locks: true` requires 5, 10, 15, 20 or 25 owned crystals from the boss's campaign to enter each Crash 2 and Crash 3 boss.
+- `secret_relic_locks: true` requires 5, 10, 15, 20 or 25 Crash 3 relics for Ski Crazed, Hang 'em High's secret entrance, Area 51?, Future Frenzy's secret entrance and Rings of Power respectively. These buttons keep their original stages while the option is enabled.
+- `key_checks: true` adds a check for picking up each key in Sunset Vista and Jaws of Darkness.
+- `secret_ending_1` requires 20 owned Crash 1 gems and The Great Hall's secret exit.
+- `secret_ending_2` requires Hub 5 access, all 25 Crash 2 crystals, all 42 gems, a Cortex clear, and all five secret exits (Air Crash, Bear Down, Un-Bearable, Hangin' Out, and Diggin' It).
+- `secret_ending_3` requires Hub 5 access, the 25 original Crash 3 crystals, all 44 original gems, all 30 original relics of any grade, and a clear of Cortex.
 - `cortex_requirements`: optional list containing `level_clears`, `token_hunt`, or both. With a Cortex goal, every selected requirement must be met before the goal Cortex entrance(s) unlock.
 - `token_percentage`: replace 1–100% of the remaining filler slots with AP Tokens (default 20%).
 - `token_required_percentage`: collect 1–100% of those tokens to win (default 80%). 

@@ -20,6 +20,7 @@ struct ActiveZone
 {
     std::string zone, key;
     unsigned campaign = 0, hub = 0;
+    unsigned secret_ending = 0;
     std::uintptr_t world = 0, zone_name = 0, info = 0, entity_context = 0, script_context = 0;
     bool operator==(const ActiveZone &other) const
     {
@@ -28,6 +29,18 @@ struct ActiveZone
     }
 };
 ActiveZone read_active_zone(HANDLE process, std::uintptr_t base = 0);
+unsigned secret_ending_started_at(HANDLE process, std::uintptr_t base, std::uintptr_t stage);
+void watch_secret_ending_start(unsigned campaign);
+bool secret_ending_started(unsigned campaign);
+void restore_secret_ending_watch();
+inline constexpr char c1_ending_graph[] = "Scripts.Graph.L127_TheGreatHall_CutsceneOutro_Trigger";
+inline constexpr char c1_ending_platform_graph[] = "Scripts.Graph.common_Gem_Platform";
+inline constexpr char c3_ending_graph[] = "Scripts.Graph.B305_NeoCortex_BossEncounter";
+inline constexpr char c2_normal_outro_path[] = "crash2/c2_outro01/c2_outro01";
+inline constexpr char c2_secret_outro_path[] = "crash2/c2_outro02/c2_outro02";
+inline constexpr char c2_normal_outro_debug[] = "crash2/c2_outro01";
+inline constexpr char c2_secret_outro_debug[] = "crash2/c2_outro02";
+std::uintptr_t ending_graph_metadata(HANDLE process, std::uintptr_t base, const char *graph);
 bool death_link_level(const ActiveZone &zone);
 struct SceneView
 {
@@ -37,9 +50,20 @@ struct SceneView
     bool camera_active = false;
     std::array<float, 3> player_position{};
     bool player_active = false;
+    unsigned c1_island = 0;
 };
+unsigned current_hub_area(unsigned campaign, const SceneView &scene);
+std::optional<std::array<std::array<float, 3>, 5>> c3_pathway_labels(const SceneView &scene);
+struct HubAreaAnchor
+{
+    unsigned area;
+    std::array<float, 3> position;
+};
+std::vector<HubAreaAnchor> c3_lift_labels(const SceneView &scene);
+unsigned c1_hub_island(std::uintptr_t entity_context);
 std::uintptr_t nst_module_base(HANDLE process);
-std::vector<ZoneRecord> read_zone_registry(HANDLE process);
+std::array<std::uintptr_t, 5> read_character_variables(HANDLE process, std::uintptr_t base);
+std::vector<ZoneRecord> read_zone_registry(HANDLE process, std::uintptr_t base);
 bool c1_entrance_progression_valid(const std::string &level, int index);
 SceneView read_scene(HANDLE process);
 struct EntranceAnchor
@@ -205,6 +229,7 @@ struct GemDiscovery
     std::array<std::optional<std::array<unsigned char, 48>>, 6> handles{};
     std::array<std::uintptr_t, 6> upgrades{}; // AP ability order, distinct from gem colors
     std::map<std::string, std::uintptr_t> graphs;
+    std::string error;
 };
 
 struct CrateProbe
@@ -305,6 +330,7 @@ struct GemRefreshProbe
     AbilityProbe method;
     std::array<std::uintptr_t, 6> variables{};
 };
+std::uintptr_t probe_game_tick_call(HANDLE process, const std::array<unsigned char, 5> &override_call = {});
 GemRefreshProbe probe_gem_refresh_at(HANDLE process, const GemDiscovery &found,
                                      const std::array<unsigned char, 5> &override_call = {});
 std::vector<unsigned char> gem_refresh_stub(const GemRefreshProbe &probe,

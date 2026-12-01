@@ -2,6 +2,8 @@
 #include <cstdint>
 #include <string>
 
+inline constexpr unsigned secret_warp_room = 6, future_tense_platform = 7, hub_area_count = 7;
+
 inline unsigned hub_area(const std::string &key)
 {
     if (key == "L226") return 3;

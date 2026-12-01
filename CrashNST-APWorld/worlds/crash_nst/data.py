@@ -9,6 +9,8 @@ from pkgutil import get_data
 GAME = "Crash Bandicoot N. Sane Trilogy"
 BASE = 0xCB0000
 PROTOCOL = 5
+COLLECTIBLE_PROTOCOL = 6
+CHARACTER_PROTOCOL = 7
 
 
 @dataclass(frozen=True)
@@ -134,14 +136,79 @@ B304|N. Gin
 B305|Neo Cortex
 """
 LEVELS = tuple(Level(*line.split("|")) for line in _LEVELS.strip().splitlines())
-BY_KEY = {level.key: level for level in LEVELS}
+GREAT_HALL = Level("L127", "The Great Hall")
+CATALOGUE_LEVELS = (*LEVELS, GREAT_HALL)
+BY_KEY = {level.key: level for level in CATALOGUE_LEVELS}
 STARTS = ("L101", "L102", "L201", "L202", "L301", "L302")
 FINALS = ("B106", "B205", "B305")
+CHARACTER_ITEMS = {1: "Crash", 2: "Coco"}
+LEVEL_CHARACTERS = {
+    **dict.fromkeys(
+        (
+            "B101",
+            "L107",
+            "B102",
+            "L114",
+            "B103",
+            "B104",
+            "B105",
+            "B106",
+            "B201",
+            "L208",
+            "B202",
+            "L213",
+            "L215",
+            "B203",
+            "B204",
+            "L222",
+            "L224",
+            "B205",
+            "L226",
+            "L302",
+            "B301",
+            "L308",
+            "B302",
+            "L312",
+            "L314",
+            "B303",
+            "L322",
+            "B305",
+            "L328",
+        ),
+        1,
+    ),
+    **dict.fromkeys(("L303", "L305", "L310", "L318", "B304", "L326", "L331"), 2),
+}
+
+
+def character_requirement(level, starting_character):
+    character = LEVEL_CHARACTERS.get(level)
+    return (
+        CHARACTER_ITEMS[character]
+        if starting_character and character and character != starting_character
+        else None
+    )
+
+
 # these stages keep their entrances when regular hub levels are shuffled
 SECRET_SOURCES = {"L226": "L215", "L227": "L216", "L331": "L314", "L332": "L311"}
 # these entrances enter another section of an existing stage, and are never shuffled
 ALTERNATE_SOURCES = {"L202": "L207", "L207": "L213", "L214": "L217"}
+C2_SECRET_EXIT_SOURCES = tuple(
+    source
+    for destination, source in {**ALTERNATE_SOURCES, **SECRET_SOURCES}.items()
+    if destination.startswith("L2")
+)
 SECRET_CHECKS = frozenset({("L202", "extra_gem"), ("L207", "gem"), ("L214", "gem")})
+C3_RELIC_ENTRANCES = {
+    "L326": 5,
+    "L307-alternate": 10,
+    "L328": 15,
+    "L319-alternate": 20,
+    "L330": 25,
+}
+ENDING_TYPES = ("secret_ending_1", "secret_ending_2", "secret_ending_3")
+GREAT_HALL_GEMS = 20
 COLORS = {
     1: ("Blue", "Green", "Orange", "Purple", "Red", "Yellow"),
     2: ("Blue", "Green", "Purple", "Red", "Yellow"),
@@ -158,7 +225,7 @@ ABILITIES = (
     "Crash 3 - Fruit Bazooka",
     "Crash 3 - Speed Shoes",
 )
-ITEMS = {f"{level.name} - Access": BASE + level.number for level in LEVELS}
+ITEMS = {f"{level.name} - Access": BASE + level.number for level in CATALOGUE_LEVELS}
 ITEMS.update({name: BASE + 2000 + index for index, name in enumerate(GEMS)})
 ITEMS.update({name: BASE + 2100 + index for index, name in enumerate(ABILITIES)})
 ITEMS["Nothing"] = BASE + 2200
@@ -166,6 +233,9 @@ FILLER = ("1-Up", "Wumpa Fruit")
 ITEMS.update({name: BASE + 2201 + index for index, name in enumerate(FILLER)})
 TOKEN = "AP Token"
 ITEMS[TOKEN] = BASE + 2203
+ITEMS.update(
+    {name: BASE + 2203 + character for character, name in CHARACTER_ITEMS.items()}
+)
 HUB_ITEMS = {
     (1, 2): "Crash 1 - Progressive Island Access",
     (2, 2): "Crash 2 - Progressive Elevator Access",
@@ -210,7 +280,7 @@ def hub_requirements(key):
 
 def lock_requirements(required, placements, hub_locks, level_locks):
     entrances = {destination: source for source, destination in placements.items()}
-    access_levels = {f"{level.name} - Access": level.key for level in LEVELS}
+    access_levels = {f"{level.name} - Access": level.key for level in CATALOGUE_LEVELS}
     result = Counter()
     for name in required:
         key = access_levels.get(name)
@@ -227,26 +297,44 @@ def lock_requirements(required, placements, hub_locks, level_locks):
 
 def validate_level_placements(selected, placements, campaigns, shuffle):
     """destinations are unique. ordinary physical entrances belong to enabled hubs."""
-    if (type(shuffle) is not int or shuffle not in (0, 1, 2)
-            or type(placements) is not dict or len(placements) != len(selected)
-            or any(key not in BY_KEY or type(value) is not str or value not in selected
-                   for key, value in placements.items())
-            or set(placements.values()) != set(selected)):
+    if (
+        type(shuffle) is not int
+        or shuffle not in (0, 1, 2)
+        or type(placements) is not dict
+        or len(placements) != len(selected)
+        or any(
+            key not in BY_KEY or type(value) is not str or value not in selected
+            for key, value in placements.items()
+        )
+        or set(placements.values()) != set(selected)
+    ):
         raise ValueError("Invalid NST tracker level placements")
     for source, destination in placements.items():
         secret = source in SECRET_SOURCES
-        if ((secret and destination != source)
-                or (not secret and BY_KEY[source].campaign not in campaigns)
-                or (source.startswith("B") and source != destination)
-                or (source.startswith("L") and not destination.startswith("L"))
-                or (shuffle != 2 and source not in selected)
-                or (shuffle == 0 and source != destination)
-                or (shuffle == 1 and source[1] != destination[1])):
+        if (
+            (secret and destination != source)
+            or (not secret and BY_KEY[source].campaign not in campaigns)
+            or (
+                (source.startswith("B") or "L127" in (source, destination))
+                and source != destination
+            )
+            or (source.startswith("L") and not destination.startswith("L"))
+            or (shuffle != 2 and source not in selected)
+            or (shuffle == 0 and source != destination)
+            or (shuffle == 1 and source[1] != destination[1])
+        ):
             raise ValueError("Invalid NST tracker entrance or shuffle mode")
-    if any(key in selected and (source not in selected or placements.get(key) != key)
-           for key, source in SECRET_SOURCES.items()):
-        raise ValueError("Secret stages need their original source levels and entrances")
-    if any(key in selected and source not in selected for key, source in ALTERNATE_SOURCES.items()):
+    if any(
+        key in selected and (source not in selected or placements.get(key) != key)
+        for key, source in SECRET_SOURCES.items()
+    ):
+        raise ValueError(
+            "Secret stages need their original source levels and entrances"
+        )
+    if any(
+        key in selected and source not in selected
+        for key, source in ALTERNATE_SOURCES.items()
+    ):
         raise ValueError("Alternate entrances need their source levels")
 
 
@@ -276,14 +364,34 @@ def validate_victory_goal(selected, bosses, config):
         type(config) is not dict
         or set(config) != {"type", "required"}
         or config["type"]
-        not in ("cortex", "all_bosses", "cortex_last", "level_clears", "token_hunt")
+        not in (
+            "cortex",
+            "all_bosses",
+            "cortex_last",
+            "level_clears",
+            "token_hunt",
+            *ENDING_TYPES,
+        )
         or type(config["required"]) is not int
         or type(bosses) is not list
         or any(type(key) is not str for key in bosses)
         or len(set(bosses)) != len(bosses)
     ):
         raise ValueError("Invalid victory goal")
-    if config["type"] in ("all_bosses", "cortex_last"):
+    if config["type"] in ENDING_TYPES:
+        campaign = ENDING_TYPES.index(config["type"]) + 1
+        expected = {1: ["L127"], 2: ["B205"], 3: ["B305"]}
+        target = GREAT_HALL_GEMS if campaign == 1 else 0
+        if (
+            config["required"] != target
+            or bosses != expected[campaign]
+            or not set(bosses) <= set(selected)
+            or (campaign > 1 and not ending_levels(campaign) <= set(selected))
+        ):
+            raise ValueError(
+                "Secret ending requires its original campaign level pool and goal boss"
+            )
+    elif config["type"] in ("all_bosses", "cortex_last"):
         campaigns = {BY_KEY[key].campaign for key in bosses if key in BY_KEY}
         expected = {
             level.key
@@ -332,7 +440,7 @@ EXTRA_GEMS = {
     "L214": "Death Route Gem",
     "L217": "Death Route Gem",
     "L218": "Death Route Gem",
-    "L219": "Death Route Gem",
+    "L219": "Gem Route Gem",
     "L220": "Purple Gem",
     "L221": "Death Route Gem",
     "L223": "Death Route Gem",
@@ -392,38 +500,6 @@ EXTRA_GEM_PATHS = {
     key: GEM_PATHS[key]
     for key in ("L212", "L219", "L225", "L304", "L309", "L311", "L316", "L321", "L325")
 }
-# first chamber AFTER each boss's award
-C3_POWER_STAGES = (6, 11, 16, 21)
-# vehicle and riding stages do not use Crash's on-foot powers.
-C3_VEHICLE_LEVELS = frozenset(
-    {
-        "L302",
-        "L303",
-        "L305",
-        "L308",
-        "L310",
-        "L312",
-        "L314",
-        "L317",
-        "L318",
-        "L322",
-        "L324",
-        "L326",
-        "L328",
-        "L330",
-        "L331",
-        "L332",
-    }
-)
-# vanilla source: 5 relics, 15 relics, 25 relics, Road Crash, Dino Might.
-C3_SECRET_POWER_COUNTS = {
-    "L326": 0,
-    "L328": 2,
-    "L330": 4,
-    "L331": 2,
-    "L332": 2,
-    "L333": 4,
-}
 CRYSTAL_LEVELS = frozenset(
     f"L{game}{index:02}" for game in (2, 3) for index in range(1, 26)
 )
@@ -449,8 +525,10 @@ def checks(level):
     """(event key, display name, stable location ID)."""
     address = BASE + 10000 + level.number * 10
     yield "clear", f"{level.name} - Clear", address
-    if level.key.startswith("B"):
+    if level.key.startswith("B") or level.key == "L127":
         return
+    if level.key in ("L115", "L124"):
+        yield "key", f"{level.name} - Key", address + 5
     label = "Gem" if level.key == "L332" else "Box Gem"
     if level.key in C1_COLORS:
         label = f"{C1_COLORS[level.key]} Gem (All Boxes, No Death)"
@@ -462,10 +540,12 @@ def checks(level):
         yield "crystal", f"{level.name} - Power Crystal", address + 4
 
 
-LOCATIONS = {name: address for level in LEVELS for _, name, address in checks(level)}
+LOCATIONS = {
+    name: address for level in CATALOGUE_LEVELS for _, name, address in checks(level)
+}
 EVENT_IDS = {
     (level.key, event): address
-    for level in LEVELS
+    for level in CATALOGUE_LEVELS
     for event, _, address in checks(level)
 }
 # colored gems reuse their route-unlock item
@@ -481,7 +561,7 @@ VANILLA_REWARDS = {
     )
     for level in LEVELS
     for event, name, address in checks(level)
-    if event != "clear"
+    if event not in ("clear", "key")
 }
 VANILLA_ITEMS = {
     name: address - 7000
@@ -489,6 +569,50 @@ VANILLA_ITEMS = {
     if name not in GEMS
 }
 ITEMS.update(VANILLA_ITEMS)
+
+
+def ending_levels(campaign):
+    return {
+        level.key
+        for level in LEVELS
+        if level.key.startswith(f"L{campaign}") and level.key != "L333"
+    }
+
+
+def collectible_names(campaign, events, selected):
+    return frozenset(
+        VANILLA_REWARDS[address]
+        for (level, event), address in EVENT_IDS.items()
+        if level in selected and int(level[1]) == campaign and event in events
+    )
+
+
+def ending_items(campaign, selected):
+    events = (
+        ("gem", "extra_gem", "crystal", "relic")
+        if campaign == 3
+        else ("gem", "extra_gem", "crystal")
+    )
+    return collectible_names(
+        campaign, events, ending_levels(campaign) if campaign > 1 else selected
+    )
+
+
+def collectible_gate(level, event, boss_crystals, secret_relics):
+    if boss_crystals and level[0] == "B" and level[1] in "23":
+        return int(level[1]), "crystal", int(level[3]) * 5
+    if secret_relics:
+        if (level, event) in (
+            ("L307", "extra_gem"),
+            ("L319", "gem"),
+            ("L319", "extra_gem"),
+        ):
+            level += "-alternate"
+        if level in C3_RELIC_ENTRANCES:
+            return 3, "relic", C3_RELIC_ENTRANCES[level]
+    return None
+
+
 CRATES = json.loads(get_data(__name__, "crates.json"))
 
 
@@ -512,27 +636,143 @@ def crate_location(crate):
 
 for crate in CRATES:
     LOCATIONS[crate_location(crate)] = crate["id"]
+
+CHECK_CATALOGUE = {
+    **{
+        str(address): {"level": key, "event": event}
+        for (key, event), address in EVENT_IDS.items()
+    },
+    **{
+        str(crate["id"]): {"level": crate["level"], "event": crate_event(crate)}
+        for crate in CRATES
+    },
+}
+
+
+def slot_checks(slot):
+    rules = slot.get("check_requirements")
+    if (
+        not isinstance(rules, dict)
+        or not rules
+        or rules.keys() - CHECK_CATALOGUE.keys()
+    ):
+        raise ValueError("Invalid NST check IDs")
+    return {address: CHECK_CATALOGUE[address] for address in rules}
+
+
 CRATE_GEM_REQUIREMENTS = {
     (crate["level"], crate_event(crate)): tuple(crate["gem_requirements"])
     for crate in CRATES
     if "gem_requirements" in crate
 }
+# the nine Nitros in this section can also be destroyed by the main-route detonator
+FUTURE_FRENZY_SECRET_CRATES = frozenset(
+    (
+        *range(13730486, 13730509),
+        13730531,
+        *range(13730576, 13730586),
+        *range(13730595, 13730598),
+    )
+)
+_FUTURE_FRENZY_SECRET_EVENTS = {
+    crate_event(crate) for crate in CRATES if crate["id"] in FUTURE_FRENZY_SECRET_CRATES
+}
+SUPER_BODY_SLAM, DOUBLE_JUMP = ABILITIES[1:3]
+FRUIT_BAZOOKA = ABILITIES[4]
+
+# stable crate IDs distinguish the tested groups even when two routes share crate names
+_C3_CRATE_POWER_GROUPS = (
+    # Future Frenzy's remaining secret-entrance and bonus crates
+    (
+        (
+            *range(13730487, 13730506),
+            13730507,
+            *range(13730509, 13730528),
+            13730531,
+            *range(13730577, 13730580),
+            *range(13730581, 13730586),
+            13730597,
+        ),
+        (DOUBLE_JUMP,),
+    ),
+    # Tomb Wader's bonus regular crate and the four Nitros plus TNT beyond it
+    ((13731599,), (DOUBLE_JUMP,)),
+    ((*range(13731587, 13731591), 13731601), (DOUBLE_JUMP, FRUIT_BAZOOKA)),
+    # Gone Tomorrow's bonus beyond the starting TNT and the Bazooka switch's outline crates
+    (
+        (
+            *range(13732564, 13732576),
+            *range(13732577, 13732581),
+            13732559,
+            13732560,
+            13732604,
+            13732605,
+        ),
+        (FRUIT_BAZOOKA,),
+    ),
+    # Flaming Passion's Bazooka-only crates and the later bonus crates that require Double Jump
+    ((13734596, 13734597, 13734605, 13734628), (FRUIT_BAZOOKA,)),
+    (
+        (
+            *range(13734581, 13734593),
+            *range(13734598, 13734605),
+            *range(13734606, 13734609),
+        ),
+        (DOUBLE_JUMP, FRUIT_BAZOOKA),
+    ),
+)
+_C3_CRATE_POWERS_BY_ID = {
+    address: powers
+    for addresses, powers in _C3_CRATE_POWER_GROUPS
+    for address in addresses
+}
+C3_CRATE_POWER_REQUIREMENTS = {
+    (crate["level"], crate_event(crate)): (
+        (DOUBLE_JUMP, FRUIT_BAZOOKA)
+        if crate.get("map_stage") == "Death"
+        else _C3_CRATE_POWERS_BY_ID[crate["id"]]
+    )
+    for crate in CRATES
+    if crate["id"] in _C3_CRATE_POWERS_BY_ID
+    or (crate["level"] == "L333" and crate.get("map_stage") == "Death")
+}
+C3_GEM_POWER_REQUIREMENTS = {
+    ("L311", "gem"): (SUPER_BODY_SLAM,),
+    ("L319", "gem"): (DOUBLE_JUMP,),
+    ("L319", "extra_gem"): (DOUBLE_JUMP,),
+    ("L320", "gem"): (DOUBLE_JUMP, FRUIT_BAZOOKA),
+    ("L321", "gem"): (FRUIT_BAZOOKA,),
+    ("L323", "gem"): (DOUBLE_JUMP, FRUIT_BAZOOKA),
+    ("L333", "gem"): (DOUBLE_JUMP, FRUIT_BAZOOKA),
+    ("L333", "extra_gem"): (DOUBLE_JUMP, FRUIT_BAZOOKA),
+}
+# Air Crash's secret entrance holds the detonator for every Nitro in the level
 SECRET_CRATE_EVENTS = frozenset(
     (crate["level"], crate_event(crate))
     for crate in CRATES
     if crate.get("secret_source")
+    or (crate["level"] == "L207" and "Nitro" in crate["name"])
 )
 
 
-def requirements(level, event):
+def requirements(level, event, starting_character=0):
     """return required items"""
     required = [f"{level.name} - Access"]
+    character = character_requirement(level.key, starting_character)
+    if character:
+        required.append(character)
     if (level.key, event) == ("L307", "extra_gem"):
         return tuple(required)
     if (level.key, event) in SECRET_CHECKS or (level.key, event) in SECRET_CRATE_EVENTS:
-        required.extend(requirements(BY_KEY[ALTERNATE_SOURCES[level.key]], "clear"))
+        required.extend(
+            requirements(
+                BY_KEY[ALTERNATE_SOURCES[level.key]], "clear", starting_character
+            )
+        )
     if level.key in SECRET_SOURCES:
-        required.extend(requirements(BY_KEY[SECRET_SOURCES[level.key]], "clear"))
+        required.extend(
+            requirements(BY_KEY[SECRET_SOURCES[level.key]], "clear", starting_character)
+        )
         if level.key == "L332":
             required.append("Crash 3 - Yellow Gem")
     if event.startswith("box:"):
@@ -546,22 +786,8 @@ def requirements(level, event):
     # a verified crate rule overrides the level-wide estimate, even when it is empty.
     colors = CRATE_GEM_REQUIREMENTS.get((level.key, event), colors)
     required.extend(f"Crash {level.campaign} - {color} Gem" for color in colors)
-    # main-path clears and crystals must not inherit optional box/bonus power gates
-    # keep conservative power requirements for the remaining on-foot objectives
-    if (
-        level.campaign == 3
-        and level.key not in C3_VEHICLE_LEVELS
-        # Sphynxinator's normal route and sapphire relic do not need the optional shortcut powers.
-        and level.key != "L316"
-        and event not in ("clear", "crystal")
-    ):
-        if level.key.startswith("B"):
-            count = int(level.key[2:]) - 1
-        elif level.key in C3_SECRET_POWER_COUNTS:
-            count = C3_SECRET_POWER_COUNTS[level.key]
-        else:
-            count = sum(int(level.key[2:]) >= first for first in C3_POWER_STAGES)
-        required.extend(ABILITIES[1 : 1 + count])
+    required.extend(C3_CRATE_POWER_REQUIREMENTS.get((level.key, event), ()))
+    required.extend(C3_GEM_POWER_REQUIREMENTS.get((level.key, event), ()))
     return tuple(dict.fromkeys(required))
 
 
@@ -582,30 +808,75 @@ def check_requirements(level, event, active_levels):
     return tuple(dict.fromkeys((*entrance_requirements(level, active_levels), *needed)))
 
 
-def entry_routes(level, placements, hub_locks, level_locks):
+def entry_routes(level, placements, hub_locks, level_locks, starting_character=0):
     routes = [
         lock_requirements(
-            requirements(level, "clear"), placements, hub_locks, level_locks
+            requirements(level, "clear", starting_character),
+            placements,
+            hub_locks,
+            level_locks,
         )
     ]
     if level.key in ALTERNATE_SOURCES:
         for source in entry_routes(
-            BY_KEY[ALTERNATE_SOURCES[level.key]], placements, hub_locks, level_locks
+            BY_KEY[ALTERNATE_SOURCES[level.key]],
+            placements,
+            hub_locks,
+            level_locks,
+            starting_character,
         ):
             needed = Counter(source)
             if level_locks:
                 needed[f"{level.name} - Access"] = 1
+            character = character_requirement(level.key, starting_character)
+            if character:
+                needed[character] = 1
             routes.append(tuple(needed.elements()))
     return tuple(dict.fromkeys(routes))
 
 
-def check_routes(level, event, placements, hub_locks, level_locks):
-    if (level.key, event) in (("L307", "extra_gem"), ("L319", "extra_gem")):
+def check_routes(
+    level, event, placements, hub_locks, level_locks, starting_character=0
+):
+    hang_clear = (level.key, event) == ("L307", "clear")
+    frenzy_box = level.key == "L319" and (event == "gem" or event.startswith("box:"))
+    if frenzy_box:
+        needed = requirements(level, event, starting_character)
+        secret_route = tuple(
+            name for name in needed if level_locks or not name.endswith(" - Access")
+        )
+        if event == "gem" or event in _FUTURE_FRENZY_SECRET_EVENTS:
+            return (secret_route,)
+        # the secret path joins the regular route after the Double Jump section
+        normal = lock_requirements(needed, placements, hub_locks, level_locks)
+        if normal == secret_route:
+            return (normal,)
+        return normal, tuple(dict.fromkeys((*secret_route, DOUBLE_JUMP)))
+    if hang_clear or (level.key, event) in (
+        ("L307", "extra_gem"),
+        ("L319", "extra_gem"),
+    ):
         # fixed secret-room entrances are outside the hub gates, independent of shuffled main entrances.
-        return (tuple(name for name in requirements(level, event)
-                      if level_locks or not name.endswith(" - Access")),)
+        secret_route = tuple(
+            name
+            for name in requirements(level, event, starting_character)
+            if level_locks or not name.endswith(" - Access")
+        )
+        if not hang_clear:
+            return (secret_route,)
+        # button 27 joins the route after the main-path checks
+        normal_route = lock_requirements(
+            requirements(level, event, starting_character),
+            placements,
+            hub_locks,
+            level_locks,
+        )
+        return tuple(dict.fromkeys((normal_route, secret_route)))
     normal = lock_requirements(
-        requirements(level, event), placements, hub_locks, level_locks
+        requirements(level, event, starting_character),
+        placements,
+        hub_locks,
+        level_locks,
     )
     secret = (level.key, event) in SECRET_CHECKS or (
         level.key,
@@ -621,10 +892,16 @@ def check_routes(level, event, placements, hub_locks, level_locks):
         return (normal,)
     routes = [] if secret else [normal]
     extras = [
-        name for name in requirements(level, event) if not name.endswith(" - Access")
+        name
+        for name in requirements(level, event, starting_character)
+        if not name.endswith(" - Access")
     ]
     for entry in entry_routes(
-        BY_KEY[ALTERNATE_SOURCES[level.key]], placements, hub_locks, level_locks
+        BY_KEY[ALTERNATE_SOURCES[level.key]],
+        placements,
+        hub_locks,
+        level_locks,
+        starting_character,
     ):
         needed = Counter(entry)
         needed |= Counter(extras)

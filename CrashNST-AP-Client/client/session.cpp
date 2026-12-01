@@ -146,8 +146,8 @@ void Session::open(const std::filesystem::path &directory, const std::string &se
 {
     if (seed.empty() || seed.size() > 256 || team < 0 || slot <= 0 || !slot_data.isObject())
         throw std::runtime_error("Invalid AP session identity");
-    if (slot_data["protocol"] != seed_protocol || !slot_data["checks"].isObject() || slot_data["checks"].empty() ||
-        !slot_data["check_requirements"].isObject() || slot_data["check_requirements"].size() != slot_data["checks"].size() ||
+    if (!supported_seed_protocol(slot_data["protocol"]) || !slot_data["check_requirements"].isObject() ||
+        slot_data["check_requirements"].empty() ||
         !slot_data["level_placements"].isObject() || !slot_data["victory_goal"].isObject() ||
         !slot_data["collectible_locations"].isObject() ||
         !slot_data["local_reward_sources"].isObject() || !slot_data["box_item_spoilers"].isBool() ||
@@ -159,12 +159,14 @@ void Session::open(const std::filesystem::path &directory, const std::string &se
             throw std::runtime_error("Seed slot data changed. Refusing old session state");
         return;
     }
+    auto expanded_checks = expand_checks(slot_data);
     if (ready())
     {
         CloseHandle(lease_);
         lease_ = INVALID_HANDLE_VALUE;
     }
     data_ = Json::Value();
+    expanded_checks_ = Json::Value();
     std::filesystem::create_directories(directory);
     path_ = directory / (digest(seed + '\n' + std::to_string(team) + '\n' + std::to_string(slot)) + ".json");
     auto lock = path_;
@@ -174,6 +176,7 @@ void Session::open(const std::filesystem::path &directory, const std::string &se
         throw std::runtime_error("Session already in use, or state directory is not writable");
     try
     {
+        expanded_checks_ = std::move(expanded_checks);
         if (std::filesystem::exists(path_))
         {
             data_ = read_json(path_);
@@ -188,16 +191,18 @@ void Session::open(const std::filesystem::path &directory, const std::string &se
                 data_["local_clears"] = Json::Value(Json::arrayValue);
                 // older clients retained local provenance only while a check was pending
                 for (auto id : pending())
-                    if (data_["slot_data"]["checks"][std::to_string(id)]["event"] == "clear")
+                    if (checks()[std::to_string(id)]["event"] == "clear")
                         data_["local_clears"].append(Json::Int64(id));
             }
             local_clears();
             local_collectibles();
             hub_entrances();
+            for (unsigned campaign = 1; campaign <= 3; ++campaign)
+                ending_seen(campaign);
             if (!location_flags().isObject() || location_flags().size() > max_checks)
                 throw std::runtime_error("Invalid saved location flags");
             for (const auto &key : location_flags().getMemberNames())
-                if (!slot_data["checks"].isMember(key) || !location_flags()[key].isUInt() || location_flags()[key].asUInt() > 7)
+                if (!checks().isMember(key) || !location_flags()[key].isUInt() || location_flags()[key].asUInt() > 7)
                     throw std::runtime_error("Invalid saved location flags");
             for (const auto &item : data_["items"])
                 validate_item(item);
@@ -236,6 +241,7 @@ void Session::open(const std::filesystem::path &directory, const std::string &se
         CloseHandle(lease_);
         lease_ = INVALID_HANDLE_VALUE;
         data_ = Json::Value();
+        expanded_checks_ = Json::Value();
         throw;
     }
 }
@@ -277,10 +283,10 @@ std::set<std::int64_t> Session::scout_locations() const
     std::set<std::int64_t> result;
     if (!ready() || slot_data()["box_item_spoilers"] != true)
         return result;
-    const auto &checks = slot_data()["checks"];
-    if (!checks.isObject() || checks.size() > max_checks)
+    const auto &selected = checks();
+    if (!selected.isObject() || selected.size() > max_checks)
         throw std::runtime_error("Invalid scout location list");
-    for (const auto &key : checks.getMemberNames())
+    for (const auto &key : selected.getMemberNames())
     {
         const auto id = std::stoll(key);
         if (id <= 0 || std::to_string(id) != key)
@@ -302,7 +308,7 @@ void Session::scouted(const Json::Value &incoming)
             !item["flags"].isUInt() || item["flags"].asUInt() > 7)
             throw std::runtime_error("Invalid scouted location flags");
         const auto key = std::to_string(item["location"].asInt64());
-        if (!slot_data()["checks"].isMember(key))
+        if (!checks().isMember(key))
             throw std::runtime_error("Scouted location is absent from this AP room");
         flags[key] = item["flags"];
     }
@@ -365,6 +371,8 @@ void Session::reset_server_state()
     data_["local_clears"] = Json::Value(Json::arrayValue);
     data_["bindings"] = Json::Value(Json::objectValue);
     data_.removeMember("hub_entrances");
+    for (unsigned campaign = 1; campaign <= 3; ++campaign)
+        data_.removeMember("c" + std::to_string(campaign) + "_ending_seen");
     data_["filler_cursor"] = 0u;
     data_["server_reset_pending"] = true;
     dirty_ = true;
@@ -387,9 +395,9 @@ std::set<std::int64_t> Session::queue(const std::set<std::int64_t> &incoming)
     std::set<std::int64_t> added;
     for (auto location : incoming)
     {
-        if (location <= 0 || !data_["slot_data"]["checks"].isMember(std::to_string(location)))
+        if (location <= 0 || !checks().isMember(std::to_string(location)))
             throw std::runtime_error("Queued location is absent from this AP room");
-        if (data_["slot_data"]["checks"][std::to_string(location)]["event"] == "clear")
+        if (checks()[std::to_string(location)]["event"] == "clear")
             clears.insert(location);
         if (!acknowledged.count(location) && values.insert(location).second)
             added.insert(location);
@@ -462,6 +470,37 @@ void Session::flush()
         dirty_ = false;
     }
 }
+bool Session::ending_seen(unsigned campaign) const
+{
+    if (!ready() || campaign < 1 || campaign > 3)
+        return false;
+    const auto key = "c" + std::to_string(campaign) + "_ending_seen";
+    if (!data_.isMember(key))
+        return false;
+    if (!data_[key].isBool())
+        throw std::runtime_error("Invalid secret ending state");
+    return data_[key].asBool();
+}
+void Session::record_ending(unsigned campaign)
+{
+    if (!ready() || campaign < 1 || campaign > 3)
+        throw std::runtime_error("Invalid secret ending observation");
+    if (ending_seen(campaign))
+        return;
+    const auto key = "c" + std::to_string(campaign) + "_ending_seen";
+    data_[key] = true;
+    dirty_ = true;
+    try
+    {
+        flush();
+    }
+    catch (...)
+    {
+        data_.removeMember(key);
+        dirty_ = true;
+        throw;
+    }
+}
 std::set<std::int64_t> Session::local_collectibles() const
 {
     if (!ready())
@@ -492,7 +531,7 @@ std::set<std::int64_t> Session::local_clears() const
         return {};
     const auto result = locations(data_["local_clears"]);
     for (auto id : result)
-        if (data_["slot_data"]["checks"][std::to_string(id)]["event"] != "clear")
+        if (checks()[std::to_string(id)]["event"] != "clear")
             throw std::runtime_error("Invalid locally earned clear");
     return result;
 }

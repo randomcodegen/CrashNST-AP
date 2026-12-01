@@ -2,6 +2,8 @@
 #include "game_runtime.h"
 #include "function_hook.h"
 #include "engine_memory.h"
+#include "save_format.h"
+#include <atomic>
 #include <iostream>
 #include <cmath>
 #include <mutex>
@@ -17,6 +19,13 @@ namespace ingame
         std::mutex collectible_mutex;
         std::vector<Collectible> collectible_config;
         std::map<std::string, unsigned> collectible_earned;
+        std::mutex level_clear_mutex;
+        std::string level_clear_profile;
+        std::set<std::string> level_clears;
+        bool level_clear_ready = false;
+        std::uint64_t level_clear_epoch = 0;
+        std::atomic<std::uint64_t> level_clear_updates{0};
+        std::atomic_bool level_clear_call_verified{false};
         thread_local bool collectible_grant_active = false;
         FunctionHook pending_hook, reward_hook, crystal_hook, relic_hook, relic_count_hook, collectible_query_hook, time_trial_hook;
         using TimeTrialResult = void (*)(int, Address, int *, int *, int *, unsigned char *, unsigned char *,
@@ -99,8 +108,72 @@ namespace ingame
                     return (c.blocked & 0x7000);
             return false;
         }
+        bool zone_session(Address zone, Address &wrapper, Address &row);
+        void completed_level(Address wrapper, Address descriptor, unsigned count, int index)
+        {
+            std::uint64_t epoch = 0;
+            {
+                std::lock_guard lock(level_clear_mutex);
+                if (level_clear_ready)
+                    epoch = level_clear_epoch;
+            }
+            const auto original = reinterpret_cast<void (*)(Address, Address, unsigned, int)>(relic_hook.original);
+            if (!epoch || index != -1 || !count)
+            {
+                original(wrapper, descriptor, count, index);
+                return;
+            }
+            const auto manager = value<Address>(base() + 0x1a5b690);
+            const auto zone = resolve(value<Address>(manager + 72));
+            const auto world = value<Address>(base() + 0x1a64690);
+            const auto zone_name = value<Address>(zone + 16);
+            const auto world_name = value<Address>(world + 184);
+            Address owner = 0, row = 0;
+            unsigned before = 0;
+            const auto offset = value<unsigned short>(descriptor + 24);
+            std::string path;
+            // CZoneInfoUserSession registers the completion descriptor at +0x1c
+            if (zone_name && world_name && offset == 0x1c &&
+                zone_session(zone, owner, row) && owner == wrapper &&
+                read(row + offset, before) && before == count - 1)
+            {
+                path = string(zone_name);
+                if (world_name != zone_name && string(world_name) != path)
+                    path.clear();
+            }
+            original(wrapper, descriptor, count, index);
+            unsigned after = 0;
+            Address current_owner = 0, current_row = 0;
+            if (path.empty() || value<Address>(base() + 0x1a64690) != world ||
+                value<Address>(world + 184) != world_name ||
+                !zone_session(zone, current_owner, current_row) || current_owner != wrapper || current_row != row ||
+                !read(row + offset, after) || after != count)
+                return;
+            if (path.rfind("maps/", 0) == 0)
+                path.erase(0, 5);
+            const auto key = save_probe::level_key(path);
+            if (key.empty() || key == "L127") // The Great Hall is awarded by the secret cutscene observer
+                return;
+            std::lock_guard lock(level_clear_mutex);
+            if (level_clear_ready && epoch == level_clear_epoch && level_clears.insert(key).second)
+                ++level_clear_updates;
+        }
         void relic_callback(Address wrapper, Address descriptor, unsigned rank, int index)
         {
+            const auto caller = reinterpret_cast<Address>(
+#ifdef _MSC_VER
+                _ReturnAddress()
+#else
+                __builtin_return_address(0)
+#endif
+            );
+            // only the completion increment in completeLevel uses this call site
+            if (caller == base() + 0x748576 && level_clear_call_verified && descriptor &&
+                descriptor == value<Address>(base() + 0x1a5bfe0))
+            {
+                completed_level(wrapper, descriptor, rank, index);
+                return;
+            }
             if (!collectible_grant_active && rank > 0 && rank <= 3 && descriptor == value<Address>(base() + 0x1a58348))
             {
                 const auto key = level_key(string(value<Address>(value<Address>(base() + 0x1a64690) + 184)));
@@ -139,7 +212,7 @@ namespace ingame
                 if (key == c.key)
                 {
                     const auto spec = collectible_spec(c.key);
-                    collectible_earned[key] |= collectible_observed(mask) & collectible_mask(*spec);
+                    collectible_earned[key] |= collectible_observed(mask) & (collectible_mask(*spec) | key_pickup_mask(key));
                     return mask & ~c.blocked;
                 }
             return mask;
@@ -162,6 +235,25 @@ namespace ingame
                 reinterpret_cast<void (*)(Address, bool)>(crystal_hook.original)(zone, collected);
         }
     } // namespace
+    LevelClearObservations level_clear_observations(const std::string &profile, bool ready)
+    {
+        std::lock_guard lock(level_clear_mutex);
+        if (profile != level_clear_profile)
+        {
+            level_clear_profile = profile;
+            level_clears.clear();
+            ++level_clear_epoch;
+        }
+        ready = ready && !profile.empty();
+        if (ready != level_clear_ready)
+        {
+            level_clear_ready = ready;
+            ++level_clear_epoch;
+        }
+        return {level_clear_updates.load(), ready ? level_clears : std::set<std::string>{}};
+    }
+    std::uint64_t level_clear_revision() { return level_clear_updates.load(); }
+
     void restore_collectible_hooks()
     {
         {
@@ -268,6 +360,8 @@ namespace ingame
                 restore_collectible_hooks();
             return;
         }
+        if (!relic_hook.installed)
+            level_clear_call_verified = code_matches(0x748571, std::array<unsigned char, 5>{0xe8, 0x0a, 0x42, 0xff, 0xff});
         if (!code_matches(0x831dfb, std::array<unsigned char, 5>{0xe8, 0xf0, 0x9c, 0xf2, 0xff}) ||
             (!collectible_query_hook.installed &&
              !code_matches(0x75baf0, std::array<unsigned char, 15>{0x48, 0x89, 0x5c, 0x24, 8, 0x48, 0x89, 0x6c, 0x24,
