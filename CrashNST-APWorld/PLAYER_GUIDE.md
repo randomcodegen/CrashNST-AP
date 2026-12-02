@@ -79,7 +79,7 @@ Press **F2** for unlocked entrances and the owned crystals, gems, relics, colore
 - `key_checks: true` adds a check for picking up each key in Sunset Vista and Jaws of Darkness.
 - `secret_ending_1` requires 20 owned Crash 1 gems and The Great Hall's secret exit.
 - `secret_ending_2` requires Hub 5 access, all 25 Crash 2 crystals, all 42 gems, a Cortex clear, and all five secret exits (Air Crash, Bear Down, Un-Bearable, Hangin' Out, and Diggin' It).
-- `secret_ending_3` requires Hub 5 access, the 25 original Crash 3 crystals, all 44 original gems, all 30 original relics of any grade, and a clear of Cortex.
+- `secret_ending_3` requires Hub 5 access, 25 Crash 3 crystals, 44 gems, 30 relics of any grade, and a Cortex clear.
 - `cortex_requirements`: optional list containing `level_clears`, `token_hunt`, or both. With a Cortex goal, every selected requirement must be met before the goal Cortex entrance(s) unlock.
 - `token_percentage`: replace 1–100% of the remaining filler slots with AP Tokens (default 20%).
 - `token_required_percentage`: collect 1–100% of those tokens to win (default 80%). 

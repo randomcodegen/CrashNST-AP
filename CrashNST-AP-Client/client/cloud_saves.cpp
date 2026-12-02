@@ -91,7 +91,7 @@ CloudSaves::CloudSaves(Session &session) : session_(session)
     root_ = session.profile_directory();
     saves_ = root_ / "AppData" / save_folder;
     key_ = session.storage_key();
-    slot_hash_ = state_digest(json(session.slot_data()));
+    slot_hash_ = state_digest(json(session.serialized_slot_data()));
     writer_ = new_writer();
     no_reparse(root_);
     std::filesystem::create_directories(root_);

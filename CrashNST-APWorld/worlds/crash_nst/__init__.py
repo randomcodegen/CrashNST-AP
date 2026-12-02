@@ -11,6 +11,7 @@ from .data import (
     PROTOCOL,
     COLLECTIBLE_PROTOCOL,
     CHARACTER_PROTOCOL,
+    COMPACT_PROTOCOL,
     CHARACTER_ITEMS,
     character_requirement,
     LEVELS,
@@ -28,6 +29,8 @@ from .data import (
     CRATES,
     CHECK_CATALOGUE,
     slot_checks,
+    expand_slot_data,
+    pack_check_groups,
     select_crates,
     level_pools,
     VANILLA_REWARDS,
@@ -53,7 +56,7 @@ from .data import (
     ENDING_TYPES,
     collectible_gate,
     collectible_names,
-    ending_items,
+    ending_reward_groups,
     hub_requirements,
     C3_RELIC_ENTRANCES,
 )
@@ -118,9 +121,6 @@ class CrashWorld(World):
             requirements(level, event, self.character_lock_start())
         )
 
-    def box_requirements(self, level, event="box:"):
-        return self.requirements(level, event)
-
     def character_lock_start(self):
         return self.starting_character if self.shuffle_characters else 0
 
@@ -153,13 +153,13 @@ class CrashWorld(World):
                 self.tracker_rules[address],
                 *(
                     tuple(self.item_id_to_name[item] for item in needed)
-                    for needed in self.tracker_slot["alternate_check_requirements"].get(
+                    for needed in self.tracker_data["alternate_check_requirements"].get(
                         str(address), []
                     )
                 ),
             ]
         else:
-            source = self.tracker_slot["local_reward_sources"][str(address)]
+            source = self.tracker_data["local_reward_sources"][str(address)]
             routes = [
                 tuple(self.item_id_to_name[item] for item in needed)
                 for needed in [
@@ -172,9 +172,9 @@ class CrashWorld(World):
         )
         if level.key == "L319" and event.startswith("box:"):
             if address in FUTURE_FRENZY_SECRET_CRATES:
-                return lambda state: self.future_frenzy_secret_open(
-                    state
-                ) and state.has_all_counts(routes[0], self.player)
+                return lambda state: self.future_frenzy_secret_open(state) and any(
+                    state.has_all_counts(needed, self.player) for needed in routes
+                )
             if len(routes) > 1:
                 normal, secret = routes
                 return lambda state: (
@@ -218,10 +218,17 @@ class CrashWorld(World):
         )
         if self.ending_campaign and self.ending_campaign not in self.enabled_campaigns:
             raise ValueError("The secret ending's campaign hub must be active")
-        self.ending_rewards = (
-            ending_items(self.ending_campaign, selected)
+        self.ending_reward_groups = (
+            ending_reward_groups(
+                self.ending_campaign,
+                selected,
+                self.victory_goal.get("future_tense", False),
+            )
             if self.ending_campaign
-            else frozenset()
+            else ()
+        )
+        self.ending_rewards = frozenset().union(
+            *(rewards for rewards, _ in self.ending_reward_groups)
         )
         if self.ending_campaign == 1 and len(self.ending_rewards) < GREAT_HALL_GEMS:
             raise ValueError(
@@ -267,7 +274,7 @@ class CrashWorld(World):
 
     def _load_tracker_slot(self):
         """Rebuild tracker state from the server slot without rerolling the seed."""
-        slot = self.tracker_slot
+        slot = self.tracker_data = expand_slot_data(self.tracker_slot)
         if slot.get("protocol") not in (
             PROTOCOL,
             COLLECTIBLE_PROTOCOL,
@@ -466,10 +473,6 @@ class CrashWorld(World):
         )
         self.key_checks = bool(self.options.key_checks.value)
         pools = level_pools(self.options.level_pool.value)
-        self.available_level_pool = {
-            f"crash_{game}": [level.key for level in pools.get(game, ())]
-            for game in (1, 2, 3)
-        }
         self.level_placements = self.select_pool_placements(pools)
         chosen = set(self.level_placements.values())
         chosen.update(key for key in FINALS if int(key[1]) in self.enabled_campaigns)
@@ -539,6 +542,9 @@ class CrashWorld(World):
                 "type": ENDING_TYPES[goal - 6],
                 "required": GREAT_HALL_GEMS if goal == 6 else 0,
             }
+            if victory["type"] == ENDING_TYPES[2] and "L333" in chosen:
+                # slots without this flag keep their original-only ending requirements.
+                victory["future_tense"] = True
         if requirements:
             victory = {
                 "type": "cortex_requirements",
@@ -794,7 +800,7 @@ class CrashWorld(World):
                 if (
                     self.tracker_slot is None
                     or address in self.tracker_rules
-                    or str(address) in self.tracker_slot.get("local_reward_sources", {})
+                    or str(address) in self.tracker_data["local_reward_sources"]
                 ):
                     menu.connect(
                         region,
@@ -991,11 +997,11 @@ class CrashWorld(World):
                     or self.local_reward_sources.get(address)
                     in self.local_progression_rewards
                 ):
-                    required |= Counter(self.requirements(level, event))
+                    for route in self.check_routes(level, event):
+                        required |= Counter(route)
         for crate in self.active_crates:
-            required |= Counter(
-                self.box_requirements(BY_KEY[crate["level"]], crate_event(crate))
-            )
+            for route in self.check_routes(BY_KEY[crate["level"]], crate_event(crate)):
+                required |= Counter(route)
         required -= starts
         locked = set(self.locked_collectibles.values())
         local_reward_items = set(self.local_reward_sources.values())
@@ -1064,11 +1070,9 @@ class CrashWorld(World):
     def ending_requirements_met(self, state):
         return (
             state.has_all_counts(Counter(self.ending_hub), self.player)
-            and state.count_from_list_unique(self.ending_rewards, self.player)
-            >= (
-                GREAT_HALL_GEMS
-                if self.ending_campaign == 1
-                else len(self.ending_rewards)
+            and all(
+                state.count_from_list_unique(rewards, self.player) >= target
+                for rewards, target in self.ending_reward_groups
             )
             and state.has_all(
                 (f"{BY_KEY[key].name} Defeated" for key in self.goal_levels),
@@ -1103,84 +1107,38 @@ class CrashWorld(World):
         if self.tracker_slot is not None:
             return self.tracker_slot
         result = {
-            "protocol": (
-                COLLECTIBLE_PROTOCOL
-                if self.boss_crystal_locks
-                or self.secret_relic_locks
-                or self.key_checks
-                or self.ending_campaign
-                else PROTOCOL
-            ),
+            "protocol": COMPACT_PROTOCOL,
             "hub_area_locks": self.hub_area_locks,
             "level_access_locks": self.level_access_locks,
-            "prototype": True,
-            "crate_checks": bool(self.active_crates),
-            "starting_levels": self.starting_levels,
             "level_shuffle": self.options.level_shuffle.value,
             "crashsanity": bool(self.options.crashsanity.value),
             "movement_styles": self.movement_styles,
             "death_link": bool(self.options.death_link.value),
             "level_placements": self.level_placements,
             "selected_campaigns": list(self.enabled_campaigns),
-            "level_pool": self.available_level_pool,
             "goal_levels": self.goal_levels,
             "victory_goal": self.victory_goal,
-            "selected_levels": [level.key for level in self.active_levels],
         }
         if self.starting_character:
-            result["protocol"] = CHARACTER_PROTOCOL
             result["starting_character"] = self.starting_character
             result["shuffle_characters"] = self.shuffle_characters
         for name in ("boss_crystal_locks", "secret_relic_locks", "key_checks"):
             if getattr(self, name):
                 result[name] = True
-        selected_checks = (
-            (str(address), CHECK_CATALOGUE[str(address)])
-            for address in sorted(self.active_checks)
+        def pack(addresses):
+            routes = {}
+            for address in sorted(addresses):
+                check = CHECK_CATALOGUE[str(address)]
+                routes[address] = [
+                    [ITEMS[name] for name in route]
+                    for route in self.check_routes(BY_KEY[check["level"]], check["event"])
+                ]
+            return pack_check_groups(routes)
+
+        result["check_groups"] = pack(self.active_checks)
+        result["local_reward_groups"] = pack(self.local_reward_sources)
+        result["vanilla_reward_ids"] = sorted(
+            self.selected_collectibles.keys() - self.shuffled_collectibles.keys()
         )
-        routes = {
-            address: self.check_routes(BY_KEY[check["level"]], check["event"])
-            for address, check in selected_checks
-        }
-        result["check_requirements"] = {
-            address: [ITEMS[name] for name in options[0]]
-            for address, options in routes.items()
-        }
-        result["alternate_check_requirements"] = {
-            address: [[ITEMS[name] for name in needed] for needed in options[1:]]
-            for address, options in routes.items()
-            if len(options) > 1
-        }
-        result["vanilla_collectibles"] = self.vanilla_collectibles
-        result["collectible_locations"] = {
-            str(address): {
-                "item": ITEMS[name],
-                "mode": (
-                    "randomized" if address in self.shuffled_collectibles else "vanilla"
-                ),
-            }
-            for address, name in self.selected_collectibles.items()
-        }
-        result["local_reward_sources"] = {
-            str(address): {
-                "level": level.key,
-                "event": event,
-                "item": ITEMS[self.local_reward_sources[address]],
-                "requirements": [
-                    ITEMS[name] for name in self.check_routes(level, event)[0]
-                ],
-                "alternate_requirements": [
-                    [ITEMS[name] for name in needed]
-                    for needed in self.check_routes(level, event)[1:]
-                ],
-            }
-            for level in self.active_levels
-            for event, _, address in checks(level)
-            if address in self.local_reward_sources
-        }
-        result["collectible_item_rewards"] = {
-            str(ITEMS[name]): str(address)
-            for address, name in self.shuffled_collectibles.items()
-        }
         result["box_item_spoilers"] = bool(self.options.box_item_spoilers.value)
         return result

@@ -171,7 +171,8 @@ static CampaignGoals parse_goals(const Json::Value &levels, const std::set<std::
     if (!levels.isArray() || levels.size() > 16 || Json::FastWriter().write(levels).size() > 1024)
         throw std::runtime_error("Invalid or missing goal_levels slot data");
     CampaignGoals result;
-    if (!goal.isObject() || goal.size() != 2 || !goal["type"].isString() || !goal["required"].isUInt() ||
+    const bool future_tense = goal.isObject() && goal.isMember("future_tense");
+    if (!goal.isObject() || goal.size() != (future_tense ? 3 : 2) || !goal["type"].isString() || !goal["required"].isUInt() ||
         Json::FastWriter().write(goal).size() > 1024)
         throw std::runtime_error("Invalid victory_goal slot data");
     result.type = goal["type"].asString();
@@ -179,6 +180,8 @@ static CampaignGoals parse_goals(const Json::Value &levels, const std::set<std::
     for (unsigned game = 1; game <= 3; ++game)
         if (result.type == "secret_ending_" + std::to_string(game))
             result.ending_campaign = game;
+    if (future_tense && (result.ending_campaign != 3 || goal["future_tense"] != true || !selected.count("L333")))
+        throw std::runtime_error("Invalid Future Tense secret ending settings");
     if (result.type != "cortex" && result.type != "all_bosses" && result.type != "cortex_last" &&
         result.type != "level_clears" && result.type != "token_hunt" && !result.ending_campaign)
         throw std::runtime_error("Unknown victory goal type");
@@ -221,15 +224,27 @@ static CampaignGoals parse_goals(const Json::Value &levels, const std::set<std::
             for (const auto &level : ingame::collectible_specs)
                 if (level.key[1] == '0' + game && std::strcmp(level.key, "L333") != 0 && !selected.count(level.key))
                     throw std::runtime_error("Secret ending requires the complete original campaign");
-        result.ending_rewards = ingame::reward_items(game, ingame::RewardKind::Gems, selected, true);
-        for (auto kind : {ingame::RewardKind::Crystals, ingame::RewardKind::Relics})
-            if (game == 3 || (game == 2 && kind == ingame::RewardKind::Crystals))
-            {
-                const auto rewards = ingame::reward_items(game, kind, selected, true);
-                result.ending_rewards.insert(rewards.begin(), rewards.end());
-            }
-        if (game == 1 && result.ending_rewards.size() < 20)
-            throw std::runtime_error("Crash 1 secret ending needs at least 20 gems");
+        using ingame::RewardKind;
+        const auto add_group = [&](RewardKind kind, unsigned target = 0) {
+            auto rewards = ingame::reward_items(game, kind, selected, !future_tense);
+            if (target > rewards.size())
+                throw std::runtime_error("Too few collectibles for the secret ending");
+            if (!target)
+                target = static_cast<unsigned>(rewards.size());
+            result.ending_rewards.push_back({std::move(rewards), target});
+        };
+        if (game == 3)
+        {
+            add_group(RewardKind::Gems, 44);
+            add_group(RewardKind::Crystals, 25);
+            add_group(RewardKind::Relics, 30);
+        }
+        else
+        {
+            add_group(RewardKind::Gems, game == 1 ? 20u : 0u);
+            if (game == 2)
+                add_group(RewardKind::Crystals);
+        }
     }
     else if (result.type == "cortex" || result.type == "all_bosses" || result.type == "cortex_last")
     {
@@ -242,12 +257,22 @@ static CampaignGoals parse_goals(const Json::Value &levels, const std::set<std::
     return result;
 }
 
+static unsigned ending_reward_progress(const CampaignGoals &goals,
+                                       const std::vector<std::pair<std::int64_t, int>> &received)
+{
+    const auto owned = ingame::owned_items(received);
+    unsigned count = 0;
+    for (const auto &group : goals.ending_rewards)
+        count += std::min(group.target, ingame::owned_rewards(group.items, owned));
+    return count;
+}
+
 unsigned goal_progress(const CampaignGoals &goals, const std::set<std::string> &completed,
                        const std::map<CheckKey, std::int64_t> &checks, const std::set<std::int64_t> &acknowledged,
                        const std::vector<std::pair<std::int64_t, int>> &received)
 {
     if (goals.ending_campaign)
-        return ingame::owned_rewards(goals.ending_rewards, ingame::owned_items(received));
+        return ending_reward_progress(goals, received);
     if (goals.type == "token_hunt")
         return static_cast<unsigned>(std::count_if(received.begin(), received.end(),
                                                    [](const auto &item) { return item.first == 0xcb0000 + 2203; }));
@@ -259,8 +284,7 @@ unsigned goal_progress(const CampaignGoals &goals, const std::set<std::string> &
 }
 bool ending_items_ready(const CampaignGoals &goals, const std::vector<std::pair<std::int64_t, int>> &received)
 {
-    const auto target = goals.ending_campaign == 1 ? 20u : goals.ending_rewards.size();
-    return ingame::owned_rewards(goals.ending_rewards, ingame::owned_items(received)) >= target &&
+    return ending_reward_progress(goals, received) == goals.ending_reward_target() &&
            std::count_if(received.begin(), received.end(), [&](const auto &item) {
                return item.first == goals.ending_hub_item;
            }) >= goals.ending_hub_count;
@@ -315,6 +339,113 @@ static const std::map<std::string, CheckKey> &location_catalogue()
         return result;
     }();
     return catalogue;
+}
+
+static Json::Value unpack_check_groups(const Json::Value &groups)
+{
+    const auto &catalogue = location_catalogue();
+    if (!groups.isArray() || groups.size() > catalogue.size())
+        throw std::runtime_error("Invalid NST check groups");
+    Json::Value checks(Json::objectValue);
+    for (const auto &group : groups)
+    {
+        if (!group.isArray() || group.size() != 2)
+            throw std::runtime_error("Invalid NST check group");
+        const auto &routes = group[0u], &ids = group[1u];
+        if (!routes.isArray() || routes.empty() || routes.size() > 3 ||
+            !ids.isArray() || ids.empty() || ids.size() > catalogue.size())
+            throw std::runtime_error("Invalid NST check group");
+        for (const auto &route : routes)
+            if (!route.isArray() || route.size() > 40 ||
+                std::any_of(route.begin(), route.end(), [](const auto &item) { return !item.isInt64(); }))
+                throw std::runtime_error("Invalid NST check route");
+        for (const auto &id : ids)
+        {
+            if (!id.isInt64())
+                throw std::runtime_error("Invalid NST check ID");
+            const auto key = std::to_string(id.asInt64());
+            if (!catalogue.count(key) || checks.isMember(key))
+                throw std::runtime_error("Unknown or duplicate NST check ID");
+            checks[key] = routes;
+        }
+    }
+    return checks;
+}
+
+static Json::Value alternate_routes(const Json::Value &routes)
+{
+    Json::Value result(Json::arrayValue);
+    for (Json::ArrayIndex i = 1; i < routes.size(); ++i)
+        result.append(routes[i]);
+    return result;
+}
+
+Json::Value expand_compact_slot_data(const Json::Value &slot)
+{
+    if (slot["protocol"] != compact_seed_protocol)
+        return {};
+    const auto &placements = slot["level_placements"];
+    if (!placements.isObject() || placements.empty() || placements.size() > 102)
+        throw std::runtime_error("Invalid NST compact level placements");
+    Json::Value levels(Json::arrayValue);
+    for (const auto &destination : placements)
+        levels.append(destination);
+    const auto selected = parse_selected_levels(levels);
+    const auto checks = unpack_check_groups(slot["check_groups"]);
+    const auto local_checks = unpack_check_groups(slot["local_reward_groups"]);
+    const auto &vanilla = slot["vanilla_reward_ids"];
+    if (!vanilla.isArray() || vanilla.size() > std::size(ingame::collectible_specs) * 4)
+        throw std::runtime_error("Invalid NST vanilla reward IDs");
+    std::set<std::int64_t> vanilla_ids;
+    for (const auto &id : vanilla)
+        if (!id.isInt64() || !vanilla_ids.insert(id.asInt64()).second)
+            throw std::runtime_error("Invalid or duplicate NST vanilla reward ID");
+
+    Json::Value result(Json::objectValue);
+    for (const auto &key : slot.getMemberNames())
+        if (key != "check_groups" && key != "local_reward_groups" && key != "vanilla_reward_ids")
+            result[key] = slot[key];
+    result["protocol"] = slot.isMember("starting_character") || slot.isMember("shuffle_characters")
+                             ? character_seed_protocol : collectible_seed_protocol;
+    result["selected_levels"] = std::move(levels);
+    auto &primary = result["check_requirements"] = Json::Value(Json::objectValue);
+    auto &alternates = result["alternate_check_requirements"] = Json::Value(Json::objectValue);
+    auto &rewards = result["collectible_locations"] = Json::Value(Json::objectValue);
+    auto &local = result["local_reward_sources"] = Json::Value(Json::objectValue);
+    for (const auto &key : checks.getMemberNames())
+    {
+        const auto &routes = checks[key];
+        primary[key] = routes[0u];
+        if (routes.size() > 1)
+            alternates[key] = alternate_routes(routes);
+    }
+    for (const auto &spec : ingame::collectible_specs)
+        if (selected.count(spec.key))
+            for (unsigned i = 0; i < std::size(spec.items); ++i)
+            {
+                if (!spec.items[i])
+                    continue;
+                const auto id = ingame::collectible_location(spec, i);
+                const auto key = std::to_string(id);
+                if (primary.isMember(key))
+                {
+                    rewards[key]["item"] = Json::Int64(spec.items[i]);
+                    rewards[key]["mode"] = vanilla_ids.erase(id) ? "vanilla" : "randomized";
+                    continue;
+                }
+                const auto &routes = local_checks[key];
+                if (routes.isNull())
+                    throw std::runtime_error("Missing NST local collectible rule");
+                auto &reward = local[key];
+                reward["level"] = spec.key;
+                reward["event"] = ingame::collectible_events[i];
+                reward["item"] = Json::Int64(spec.items[i]);
+                reward["requirements"] = routes[0u];
+                reward["alternate_requirements"] = alternate_routes(routes);
+            }
+    if (!vanilla_ids.empty() || local.size() != local_checks.size())
+        throw std::runtime_error("Invalid NST compact collectible sources");
+    return result;
 }
 
 Json::Value expand_checks(const Json::Value &slot)
@@ -372,10 +503,12 @@ static std::map<CheckKey, std::int64_t> parse_checks(const Json::Value &root)
     return parsed;
 }
 
-SeedConfig::SeedConfig(const Json::Value &data)
+SeedConfig::SeedConfig(const Json::Value &slot)
 {
-    if (!supported_seed_protocol(data["protocol"]))
+    if (!supported_seed_protocol(slot["protocol"]))
         throw std::runtime_error("Unsupported seed protocol. Generate a seed with the current APWorld");
+    const auto expanded_data = expand_compact_slot_data(slot);
+    const auto &data = expanded_data.isNull() ? slot : expanded_data;
     if (!data["level_shuffle"].isInt())
         throw std::runtime_error("Invalid seed shuffle mode");
     if (!data["hub_area_locks"].isBool() || !data["level_access_locks"].isBool())

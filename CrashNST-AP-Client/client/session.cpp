@@ -146,12 +146,13 @@ void Session::open(const std::filesystem::path &directory, const std::string &se
 {
     if (seed.empty() || seed.size() > 256 || team < 0 || slot <= 0 || !slot_data.isObject())
         throw std::runtime_error("Invalid AP session identity");
-    if (!supported_seed_protocol(slot_data["protocol"]) || !slot_data["check_requirements"].isObject() ||
-        slot_data["check_requirements"].empty() ||
-        !slot_data["level_placements"].isObject() || !slot_data["victory_goal"].isObject() ||
-        !slot_data["collectible_locations"].isObject() ||
-        !slot_data["local_reward_sources"].isObject() || !slot_data["box_item_spoilers"].isBool() ||
-        !slot_data["death_link"].isBool())
+    auto expanded_slot_data = expand_compact_slot_data(slot_data);
+    const auto &rules = expanded_slot_data.isNull() ? slot_data : expanded_slot_data;
+    if (!supported_seed_protocol(slot_data["protocol"]) || !rules["check_requirements"].isObject() ||
+        rules["check_requirements"].empty() || !rules["level_placements"].isObject() ||
+        !rules["victory_goal"].isObject() || !rules["collectible_locations"].isObject() ||
+        !rules["local_reward_sources"].isObject() || !rules["box_item_spoilers"].isBool() ||
+        !rules["death_link"].isBool())
         throw std::runtime_error("Unsupported NST slot data. Generate a seed with the current APWorld");
     if (ready() && data_["seed"] == seed && data_["team"] == team && data_["slot"] == slot)
     {
@@ -159,13 +160,14 @@ void Session::open(const std::filesystem::path &directory, const std::string &se
             throw std::runtime_error("Seed slot data changed. Refusing old session state");
         return;
     }
-    auto expanded_checks = expand_checks(slot_data);
+    auto expanded_checks = expand_checks(rules);
     if (ready())
     {
         CloseHandle(lease_);
         lease_ = INVALID_HANDLE_VALUE;
     }
     data_ = Json::Value();
+    expanded_slot_data_ = Json::Value();
     expanded_checks_ = Json::Value();
     std::filesystem::create_directories(directory);
     path_ = directory / (digest(seed + '\n' + std::to_string(team) + '\n' + std::to_string(slot)) + ".json");
@@ -176,6 +178,7 @@ void Session::open(const std::filesystem::path &directory, const std::string &se
         throw std::runtime_error("Session already in use, or state directory is not writable");
     try
     {
+        expanded_slot_data_ = std::move(expanded_slot_data);
         expanded_checks_ = std::move(expanded_checks);
         if (std::filesystem::exists(path_))
         {
@@ -241,6 +244,7 @@ void Session::open(const std::filesystem::path &directory, const std::string &se
         CloseHandle(lease_);
         lease_ = INVALID_HANDLE_VALUE;
         data_ = Json::Value();
+        expanded_slot_data_ = Json::Value();
         expanded_checks_ = Json::Value();
         throw;
     }
@@ -507,14 +511,14 @@ std::set<std::int64_t> Session::local_collectibles() const
         return {};
     const auto result = locations(data_["local_collectibles"]);
     for (auto id : result)
-        ingame::local_collectible_item(data_["slot_data"], id);
+        ingame::local_collectible_item(slot_data(), id);
     return result;
 }
 void Session::observe_collectible(std::int64_t location)
 {
     if (!ready())
         throw std::runtime_error("Local collectible before session identity");
-    ingame::local_collectible_item(data_["slot_data"], location);
+    ingame::local_collectible_item(slot_data(), location);
     auto observed = local_collectibles();
     if (observed.insert(location).second)
     {
@@ -617,7 +621,7 @@ void Session::restore_cloud_progress(const Json::Value &progress)
     auto collected = local_collectibles();
     for (auto id : locations(progress["local_collectibles"]))
     {
-        ingame::local_collectible_item(data_["slot_data"], id);
+        ingame::local_collectible_item(slot_data(), id);
         collected.insert(id);
     }
     data_["filler_cursor"] = std::max(filler_cursor(), cursor.asUInt());

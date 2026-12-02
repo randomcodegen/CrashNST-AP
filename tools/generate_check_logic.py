@@ -14,6 +14,7 @@ from data import (
     CRATE_GEM_REQUIREMENTS,
     CHECK_CATALOGUE,
     C3_CRATE_POWER_REQUIREMENTS,
+    C3_ALTERNATE_POWER_REQUIREMENTS,
     SECRET_CHECKS,
     SECRET_CRATE_EVENTS,
     FUTURE_FRENZY_SECRET_CRATES,
@@ -52,9 +53,14 @@ def header():
         events = list(dict.fromkeys(events))
         rules = []
         for event in events:
-            ids = ", ".join(
-                str(ITEMS[name]) for name in check_requirements(level, event, (level,))
+            # the client uses these IDs to validate both primary and alternate slot rules
+            names = dict.fromkeys(
+                (
+                    *check_requirements(level, event, (level,)),
+                    *C3_ALTERNATE_POWER_REQUIREMENTS.get((level.key, event), ()),
+                )
             )
+            ids = ", ".join(str(ITEMS[name]) for name in names)
             rules.append("{" + json.dumps(event) + ", {" + ids + "}}")
         secret = (
             ", {" + ", ".join(map(str, sorted(secret_checks[level.key]))) + "}"

@@ -56,11 +56,16 @@ public:
     std::string storage_key() const { return "CrashNST:" + path_.stem().string() + ":progress:v2"; }
     Json::Value cloud_progress() const;
     void restore_cloud_progress(const Json::Value &progress);
-    const Json::Value &slot_data() const { return data_["slot_data"]; }
+    const Json::Value &slot_data() const
+    {
+        return expanded_slot_data_.isNull() ? serialized_slot_data() : expanded_slot_data_;
+    }
+    const Json::Value &serialized_slot_data() const { return data_["slot_data"]; }
     const Json::Value &checks() const { return expanded_checks_; }
 
 private:
     Json::Value data_;
+    Json::Value expanded_slot_data_;
     Json::Value expanded_checks_;
     std::filesystem::path path_;
     HANDLE lease_ = INVALID_HANDLE_VALUE;

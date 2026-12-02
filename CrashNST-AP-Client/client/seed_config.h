@@ -8,12 +8,20 @@
 inline constexpr int seed_protocol = 5;
 inline constexpr int collectible_seed_protocol = 6;
 inline constexpr int character_seed_protocol = 7;
+inline constexpr int compact_seed_protocol = 8;
 inline bool supported_seed_protocol(const Json::Value &value)
 {
-    return value.isInt() && value.asInt() >= seed_protocol && value.asInt() <= character_seed_protocol;
+    return value.isInt() && value.asInt() >= seed_protocol && value.asInt() <= compact_seed_protocol;
 }
 using CheckKey = std::pair<std::string, std::string>;
+// Legacy slots already contain expanded rules. Return null for those slots.
+Json::Value expand_compact_slot_data(const Json::Value &slot);
 Json::Value expand_checks(const Json::Value &slot);
+struct EndingRewardGroup
+{
+    std::set<std::int64_t> items;
+    unsigned target;
+};
 struct CampaignGoals
 {
     std::set<std::string> levels, regular_levels;
@@ -21,11 +29,18 @@ struct CampaignGoals
     unsigned required = 0;
     std::map<std::string, unsigned> requirements;
     unsigned ending_campaign = 0;
-    std::set<std::int64_t> ending_rewards;
+    std::vector<EndingRewardGroup> ending_rewards;
     std::int64_t ending_hub_item = 0;
     unsigned ending_hub_count = 0;
     bool requires_c2_secret_exits() const { return ending_campaign == 2; }
     bool requires_ending_scene() const { return ending_campaign != 0; }
+    unsigned ending_reward_target() const
+    {
+        unsigned total = 0;
+        for (const auto &group : ending_rewards)
+            total += group.target;
+        return total;
+    }
 };
 struct SeedConfig
 {

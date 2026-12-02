@@ -34635,7 +34635,8 @@
     "level": "L316",
     "map_member": "maps/Crash3/L316_Sphynxinator/L316_Sphynxinator.igz",
     "map_stage": "Main",
-    "id": 13727496
+    "id": 13727496,
+    "gem_requirements": []
   },
   {
     "name": "Crate_Bonus_Random",
@@ -34643,7 +34644,8 @@
     "level": "L316",
     "map_member": "maps/Crash3/L316_Sphynxinator/L316_Sphynxinator.igz",
     "map_stage": "Main",
-    "id": 13727497
+    "id": 13727497,
+    "gem_requirements": []
   },
   {
     "name": "Crate_Bonus_ExtraLife",

@@ -306,11 +306,11 @@ void ClientRuntime::update_saves(ClientTick &tick)
         const bool ending_seen = goals->requires_ending_scene() && session.ending_seen(goals->ending_campaign);
         if (goals->ending_campaign)
         {
-            const auto target = goals->ending_campaign == 1 ? 20u : goals->ending_rewards.size();
+            const auto target = goals->ending_reward_target();
             const auto owned = goal_progress(*goals, completed_levels, tick.checks, tick.checked, tick.items);
             const bool secret_exits = goals->requires_c2_secret_exits();
             goal_hud = (secret_exits ? "" : "Secret ending: ") +
-                       std::to_string(std::min<std::size_t>(owned, target)) + '/' + std::to_string(target) +
+                       std::to_string(owned) + '/' + std::to_string(target) +
                        (goals->ending_campaign == 1 ? " gems" : " collectibles");
             if (secret_exits)
                 goal_hud += " | " + std::to_string(c2_exits.count()) + '/' + std::to_string(c2_exits.size()) + " secret exits";

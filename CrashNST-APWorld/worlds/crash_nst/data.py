@@ -11,6 +11,7 @@ BASE = 0xCB0000
 PROTOCOL = 5
 COLLECTIBLE_PROTOCOL = 6
 CHARACTER_PROTOCOL = 7
+COMPACT_PROTOCOL = 8
 
 
 @dataclass(frozen=True)
@@ -362,7 +363,15 @@ def validate_victory_goal(selected, bosses, config):
     regular = sum(key.startswith("L") for key in selected)
     if (
         type(config) is not dict
-        or set(config) != {"type", "required"}
+        or (
+            set(config) != {"type", "required"}
+            and not (
+                set(config) == {"type", "required", "future_tense"}
+                and config["type"] == ENDING_TYPES[2]
+                and config["future_tense"] is True
+                and "L333" in selected
+            )
+        )
         or config["type"]
         not in (
             "cortex",
@@ -587,15 +596,16 @@ def collectible_names(campaign, events, selected):
     )
 
 
-def ending_items(campaign, selected):
-    events = (
-        ("gem", "extra_gem", "crystal", "relic")
-        if campaign == 3
-        else ("gem", "extra_gem", "crystal")
-    )
-    return collectible_names(
-        campaign, events, ending_levels(campaign) if campaign > 1 else selected
-    )
+def ending_reward_groups(campaign, selected, future_tense=False):
+    eligible = selected if campaign == 1 or future_tense else ending_levels(campaign)
+    gems = collectible_names(campaign, ("gem", "extra_gem"), eligible)
+    if campaign == 1:
+        return ((gems, GREAT_HALL_GEMS),)
+    crystals = collectible_names(campaign, ("crystal",), eligible)
+    if campaign == 2:
+        return (gems, len(gems)), (crystals, len(crystals))
+    relics = collectible_names(campaign, ("relic",), eligible)
+    return (gems, 44), (crystals, 25), (relics, 30)
 
 
 def collectible_gate(level, event, boss_crystals, secret_relics):
@@ -649,7 +659,125 @@ CHECK_CATALOGUE = {
 }
 
 
+def pack_check_groups(routes_by_address):
+    groups = {}
+    for address, routes in routes_by_address.items():
+        groups.setdefault(tuple(map(tuple, routes)), []).append(address)
+    return [
+        [list(map(list, routes)), addresses] for routes, addresses in groups.items()
+    ]
+
+
+def _unpack_check_groups(groups):
+    if type(groups) is not list or len(groups) > len(CHECK_CATALOGUE):
+        raise ValueError("Invalid NST check groups")
+    by_address = {}
+    for group in groups:
+        if type(group) is not list or len(group) != 2:
+            raise ValueError("Invalid NST check group")
+        routes, addresses = group
+        if (
+            type(routes) is not list
+            or not 1 <= len(routes) <= 3
+            or any(
+                type(route) is not list
+                or len(route) > 40
+                or any(type(item) is not int for item in route)
+                for route in routes
+            )
+            or type(addresses) is not list
+            or not 1 <= len(addresses) <= len(CHECK_CATALOGUE)
+        ):
+            raise ValueError("Invalid NST check group")
+        for address in addresses:
+            key = str(address)
+            if (
+                type(address) is not int
+                or key not in CHECK_CATALOGUE
+                or key in by_address
+            ):
+                raise ValueError("Unknown or duplicate NST check ID")
+            by_address[key] = routes
+    return by_address
+
+
+def expand_slot_data(slot):
+    if slot.get("protocol") != COMPACT_PROTOCOL:
+        return slot
+    placements = slot.get("level_placements")
+    if (
+        type(placements) is not dict
+        or not 1 <= len(placements) <= len(BY_KEY)
+        or any(type(key) is not str or key not in BY_KEY for key in placements.values())
+        or len(set(placements.values())) != len(placements)
+    ):
+        raise ValueError("Invalid NST compact level placements")
+    selected = set(placements.values())
+    checks_by_id = _unpack_check_groups(slot.get("check_groups"))
+    local_by_id = _unpack_check_groups(slot.get("local_reward_groups"))
+    vanilla = slot.get("vanilla_reward_ids")
+    if (
+        type(vanilla) is not list
+        or len(vanilla) > len(VANILLA_REWARDS)
+        or any(type(address) is not int for address in vanilla)
+    ):
+        raise ValueError("Invalid NST vanilla reward IDs")
+    expected = {
+        str(address): ITEMS[name]
+        for address, name in VANILLA_REWARDS.items()
+        if CHECK_CATALOGUE[str(address)]["level"] in selected
+    }
+    checked_rewards = expected.keys() & checks_by_id.keys()
+    vanilla_ids = {str(address) for address in vanilla}
+    if (
+        len(vanilla_ids) != len(vanilla)
+        or vanilla_ids - checked_rewards
+        or local_by_id.keys() != expected.keys() - checked_rewards
+    ):
+        raise ValueError("Invalid NST compact collectible sources")
+    return {
+        **{
+            key: value
+            for key, value in slot.items()
+            if key not in ("check_groups", "local_reward_groups", "vanilla_reward_ids")
+        },
+        "protocol": (
+            CHARACTER_PROTOCOL
+            if "starting_character" in slot or "shuffle_characters" in slot
+            else COLLECTIBLE_PROTOCOL
+        ),
+        "selected_levels": [
+            level.key for level in CATALOGUE_LEVELS if level.key in selected
+        ],
+        "check_requirements": {
+            address: routes[0] for address, routes in checks_by_id.items()
+        },
+        "alternate_check_requirements": {
+            address: routes[1:]
+            for address, routes in checks_by_id.items()
+            if len(routes) > 1
+        },
+        "collectible_locations": {
+            address: {
+                "item": expected[address],
+                "mode": "vanilla" if address in vanilla_ids else "randomized",
+            }
+            for address in checked_rewards
+        },
+        "local_reward_sources": {
+            address: {
+                **CHECK_CATALOGUE[address],
+                "item": expected[address],
+                "requirements": routes[0],
+                "alternate_requirements": routes[1:],
+            }
+            for address, routes in local_by_id.items()
+        },
+    }
+
+
 def slot_checks(slot):
+    slot = expand_slot_data(slot)
     rules = slot.get("check_requirements")
     if (
         not isinstance(rules, dict)
@@ -678,7 +806,8 @@ _FUTURE_FRENZY_SECRET_EVENTS = {
     crate_event(crate) for crate in CRATES if crate["id"] in FUTURE_FRENZY_SECRET_CRATES
 }
 SUPER_BODY_SLAM, DOUBLE_JUMP = ABILITIES[1:3]
-FRUIT_BAZOOKA = ABILITIES[4]
+DEATH_TORNADO_SPIN, FRUIT_BAZOOKA = ABILITIES[3:5]
+_TOMB_WADER_BONUS_EXPLOSIVES = (*range(13731587, 13731591), 13731601)
 
 # stable crate IDs distinguish the tested groups even when two routes share crate names
 _C3_CRATE_POWER_GROUPS = (
@@ -695,19 +824,11 @@ _C3_CRATE_POWER_GROUPS = (
         ),
         (DOUBLE_JUMP,),
     ),
-    # Tomb Wader's bonus regular crate and the four Nitros plus TNT beyond it
-    ((13731599,), (DOUBLE_JUMP,)),
-    ((*range(13731587, 13731591), 13731601), (DOUBLE_JUMP, FRUIT_BAZOOKA)),
-    # Gone Tomorrow's bonus beyond the starting TNT and the Bazooka switch's outline crates
+    # Tomb Wader's four Nitros and TNT can be reached with either power
+    (_TOMB_WADER_BONUS_EXPLOSIVES, (DOUBLE_JUMP,)),
+    # Gone Tomorrow's far bonus groups can also be shot
     (
-        (
-            *range(13732564, 13732576),
-            *range(13732577, 13732581),
-            13732559,
-            13732560,
-            13732604,
-            13732605,
-        ),
+        (13732565, 13732566, *range(13732569, 13732576), 13732579, 13732580),
         (FRUIT_BAZOOKA,),
     ),
     # Flaming Passion's Bazooka-only crates and the later bonus crates that require Double Jump
@@ -720,6 +841,12 @@ _C3_CRATE_POWER_GROUPS = (
         ),
         (DOUBLE_JUMP, FRUIT_BAZOOKA),
     ),
+    # Future Tense's upper path needs the Bazooka switch before the Death Route
+    (
+        (13744818, 13744819, 13744846, 13744860, 13744881, 13744887, 13744888),
+        (FRUIT_BAZOOKA,),
+    ),
+    ((13744851,), (DOUBLE_JUMP, FRUIT_BAZOOKA)),
 )
 _C3_CRATE_POWERS_BY_ID = {
     address: powers
@@ -740,11 +867,35 @@ C3_GEM_POWER_REQUIREMENTS = {
     ("L311", "gem"): (SUPER_BODY_SLAM,),
     ("L319", "gem"): (DOUBLE_JUMP,),
     ("L319", "extra_gem"): (DOUBLE_JUMP,),
-    ("L320", "gem"): (DOUBLE_JUMP, FRUIT_BAZOOKA),
+    ("L320", "gem"): (DOUBLE_JUMP,),
     ("L321", "gem"): (FRUIT_BAZOOKA,),
     ("L323", "gem"): (DOUBLE_JUMP, FRUIT_BAZOOKA),
     ("L333", "gem"): (DOUBLE_JUMP, FRUIT_BAZOOKA),
     ("L333", "extra_gem"): (DOUBLE_JUMP, FRUIT_BAZOOKA),
+}
+_C3_ALTERNATE_POWER_GROUPS = (
+    # Future Frenzy crates that can be shot from the secret entrance without jumping
+    (
+        (13730487, 13730488, 13730489, 13730490, 13730577, 13730578, 13730579),
+        (FRUIT_BAZOOKA,),
+    ),
+    (_TOMB_WADER_BONUS_EXPLOSIVES, (FRUIT_BAZOOKA,)),
+    # Gone Tomorrow's bonus can be traversed with jumps for individual Boxsanity checks
+    (range(13732569, 13732576), (DOUBLE_JUMP,)),
+    ((13732565, 13732566, 13732579, 13732580), (DOUBLE_JUMP, DEATH_TORNADO_SPIN)),
+)
+_C3_ALTERNATE_POWERS_BY_ID = {
+    address: powers
+    for addresses, powers in _C3_ALTERNATE_POWER_GROUPS
+    for address in addresses
+}
+C3_ALTERNATE_POWER_REQUIREMENTS = {
+    ("L320", "gem"): (FRUIT_BAZOOKA,),
+    **{
+        (crate["level"], crate_event(crate)): _C3_ALTERNATE_POWERS_BY_ID[crate["id"]]
+        for crate in CRATES
+        if crate["id"] in _C3_ALTERNATE_POWERS_BY_ID
+    },
 }
 # Air Crash's secret entrance holds the detonator for every Nitro in the level
 SECRET_CRATE_EVENTS = frozenset(
@@ -755,7 +906,7 @@ SECRET_CRATE_EVENTS = frozenset(
 )
 
 
-def requirements(level, event, starting_character=0):
+def requirements(level, event, starting_character=0, *, alternate_powers=False):
     """return required items"""
     required = [f"{level.name} - Access"]
     character = character_requirement(level.key, starting_character)
@@ -786,8 +937,12 @@ def requirements(level, event, starting_character=0):
     # a verified crate rule overrides the level-wide estimate, even when it is empty.
     colors = CRATE_GEM_REQUIREMENTS.get((level.key, event), colors)
     required.extend(f"Crash {level.campaign} - {color} Gem" for color in colors)
-    required.extend(C3_CRATE_POWER_REQUIREMENTS.get((level.key, event), ()))
-    required.extend(C3_GEM_POWER_REQUIREMENTS.get((level.key, event), ()))
+    check = level.key, event
+    if alternate_powers:
+        required.extend(C3_ALTERNATE_POWER_REQUIREMENTS[check])
+    else:
+        required.extend(C3_CRATE_POWER_REQUIREMENTS.get(check, ()))
+        required.extend(C3_GEM_POWER_REQUIREMENTS.get(check, ()))
     return tuple(dict.fromkeys(required))
 
 
@@ -838,45 +993,51 @@ def entry_routes(level, placements, hub_locks, level_locks, starting_character=0
 def check_routes(
     level, event, placements, hub_locks, level_locks, starting_character=0
 ):
-    hang_clear = (level.key, event) == ("L307", "clear")
+    check = level.key, event
+    needed = requirements(level, event, starting_character)
+    power_routes = [needed]
+    if check in C3_ALTERNATE_POWER_REQUIREMENTS:
+        power_routes.append(
+            requirements(level, event, starting_character, alternate_powers=True)
+        )
+    hang_clear = check == ("L307", "clear")
     frenzy_box = level.key == "L319" and (event == "gem" or event.startswith("box:"))
     if frenzy_box:
-        needed = requirements(level, event, starting_character)
-        secret_route = tuple(
-            name for name in needed if level_locks or not name.endswith(" - Access")
+        secret_routes = tuple(
+            tuple(
+                name for name in route if level_locks or not name.endswith(" - Access")
+            )
+            for route in power_routes
         )
         if event == "gem" or event in _FUTURE_FRENZY_SECRET_EVENTS:
-            return (secret_route,)
+            return secret_routes
         # the secret path joins the regular route after the Double Jump section
+        secret_route = secret_routes[0]
         normal = lock_requirements(needed, placements, hub_locks, level_locks)
         if normal == secret_route:
             return (normal,)
         return normal, tuple(dict.fromkeys((*secret_route, DOUBLE_JUMP)))
-    if hang_clear or (level.key, event) in (
+    if hang_clear or check in (
         ("L307", "extra_gem"),
         ("L319", "extra_gem"),
     ):
         # fixed secret-room entrances are outside the hub gates, independent of shuffled main entrances.
         secret_route = tuple(
-            name
-            for name in requirements(level, event, starting_character)
-            if level_locks or not name.endswith(" - Access")
+            name for name in needed if level_locks or not name.endswith(" - Access")
         )
         if not hang_clear:
             return (secret_route,)
         # button 27 joins the route after the main-path checks
         normal_route = lock_requirements(
-            requirements(level, event, starting_character),
+            needed,
             placements,
             hub_locks,
             level_locks,
         )
         return tuple(dict.fromkeys((normal_route, secret_route)))
-    normal = lock_requirements(
-        requirements(level, event, starting_character),
-        placements,
-        hub_locks,
-        level_locks,
+    normal_routes = tuple(
+        lock_requirements(route, placements, hub_locks, level_locks)
+        for route in power_routes
     )
     secret = (level.key, event) in SECRET_CHECKS or (
         level.key,
@@ -889,13 +1050,9 @@ def check_routes(
         or (level.key != "L202" and event != "relic")
     )
     if not alternate:
-        return (normal,)
-    routes = [] if secret else [normal]
-    extras = [
-        name
-        for name in requirements(level, event, starting_character)
-        if not name.endswith(" - Access")
-    ]
+        return normal_routes
+    routes = [] if secret else list(normal_routes)
+    extras = [name for name in needed if not name.endswith(" - Access")]
     for entry in entry_routes(
         BY_KEY[ALTERNATE_SOURCES[level.key]],
         placements,
