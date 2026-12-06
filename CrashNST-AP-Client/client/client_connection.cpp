@@ -314,9 +314,9 @@ void ClientRuntime::handle_commands()
                         save_dir.clear();
                         server_matches_session = false;
                         observed_seed.clear();
-                        session_failed = false;
-                        session_error.clear();
                     }
+                    session_failed = false;
+                    session_error.clear();
                     server = staged_server;
                     slot = staged_slot;
                     session_profile = server + '\n' + slot;
@@ -527,6 +527,8 @@ void ClientRuntime::process_packets(AP_ConnectionStatus status)
                     startup_connection.packet(command, message.get("fallback_pending", true).asBool());
                     if (command == "NativeTransport")
                         transport_connected_at = std::chrono::steady_clock::now();
+                    else if (command == "NativeFatal")
+                        throw std::runtime_error("AP transport: " + message["reason"].asString());
                     else if (command == "NativeDisconnected")
                     {
                         std::string notice = "AP disconnected";
@@ -655,5 +657,8 @@ void ClientRuntime::process_packets(AP_ConnectionStatus status)
             server_matches_session = false;
             fresh_receipts.clear();
             popups_ready = false;
+            std::cerr << "AP session stopped: " << session_error << std::endl;
+            if (!room_identity_changed)
+                print_console("AP session stopped. See the client log for details, then use /connect to try again.");
         }
 }

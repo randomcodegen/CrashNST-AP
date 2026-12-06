@@ -37,12 +37,12 @@ class DirectInputEnumeration
         if (cached)
         {
             for (auto device : cached->devices)
-                if (callback(&device, context) != DIENUM_CONTINUE)
+                if (callback(&device, context) == DIENUM_STOP)
                     break;
             return cached->result;
         }
 
-        Capture capture{callback, context, true, {}};
+        Capture capture{callback, context, true, false, {}};
         const auto result = scan(input, type, collect, &capture, flags);
         if (SUCCEEDED(result) && capture.complete)
             try
@@ -73,6 +73,7 @@ class DirectInputEnumeration
         LPDIENUMDEVICESCALLBACKA callback;
         void *context;
         bool complete;
+        bool stopped;
         std::vector<DIDEVICEINSTANCEA> devices;
     };
 
@@ -90,10 +91,11 @@ class DirectInputEnumeration
             {
                 capture.complete = false;
             }
-        const auto result = capture.callback(device, capture.context);
-        if (result != DIENUM_CONTINUE)
-            capture.complete = false;
-        return result;
+        if (!capture.stopped)
+            capture.stopped = capture.callback(device, capture.context) == DIENUM_STOP;
+        // keep collecting the snapshot after the game has found the device it wants.
+        // a later poll can replay the full device list without touching USB again.
+        return capture.stopped && !capture.complete ? DIENUM_STOP : DIENUM_CONTINUE;
     }
 
     std::mutex mutex_;
