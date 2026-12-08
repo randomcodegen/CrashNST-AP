@@ -16,6 +16,9 @@ class DirectInputEnumeration
   public:
     using Scan = HRESULT(STDMETHODCALLTYPE *)(IDirectInput8A *, DWORD, LPDIENUMDEVICESCALLBACKA, void *, DWORD);
 
+    // a device change rescans at most once per interval, so a resetting USB device cannot trigger a scan loop
+    explicit DirectInputEnumeration(ULONGLONG rescan_interval_ms = 5000) : rescan_interval_(rescan_interval_ms) {}
+
     void invalidate()
     {
         ++generation_;
@@ -31,7 +34,7 @@ class DirectInputEnumeration
         {
             std::lock_guard<std::mutex> guard(mutex_);
             if (snapshot_ && snapshot_->input == input && snapshot_->type == type && snapshot_->flags == flags &&
-                snapshot_->generation == generation)
+                (snapshot_->generation == generation || GetTickCount64() - snapshot_->scanned < rescan_interval_))
                 cached = snapshot_;
         }
         if (cached)
@@ -43,12 +46,13 @@ class DirectInputEnumeration
         }
 
         Capture capture{callback, context, true, false, {}};
+        const auto scanned = GetTickCount64();
         const auto result = scan(input, type, collect, &capture, flags);
         if (SUCCEEDED(result) && capture.complete)
             try
             {
                 auto snapshot = std::make_shared<Snapshot>(
-                    Snapshot{input, type, flags, generation, result, std::move(capture.devices)});
+                    Snapshot{input, type, flags, generation, scanned, result, std::move(capture.devices)});
                 std::lock_guard<std::mutex> guard(mutex_);
                 if (generation_.load() == generation)
                     snapshot_ = std::move(snapshot);
@@ -65,6 +69,7 @@ class DirectInputEnumeration
         IDirectInput8A *input;
         DWORD type, flags;
         unsigned generation;
+        ULONGLONG scanned;
         HRESULT result;
         std::vector<DIDEVICEINSTANCEA> devices;
     };
@@ -98,6 +103,7 @@ class DirectInputEnumeration
         return capture.stopped && !capture.complete ? DIENUM_STOP : DIENUM_CONTINUE;
     }
 
+    const ULONGLONG rescan_interval_;
     std::mutex mutex_;
     std::shared_ptr<const Snapshot> snapshot_;
     std::atomic<unsigned> generation_{0};

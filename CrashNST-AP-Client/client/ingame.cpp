@@ -223,8 +223,13 @@ namespace
     {
         return active && console_open ? 0 : GetAsyncKeyState(key);
     }
+    // NST queries every empty XInput slot each frame, and each empty-slot query searches for devices
+    std::atomic<ULONGLONG> empty_slot_until[XUSER_MAX_COUNT]{};
     DWORD WINAPI controller_state(DWORD index, XINPUT_STATE *state)
     {
+        const bool slot = index < XUSER_MAX_COUNT;
+        if (slot && GetTickCount64() < empty_slot_until[index])
+            return ERROR_DEVICE_NOT_CONNECTED;
         using Query = DWORD(WINAPI *)(DWORD, XINPUT_STATE *);
         Query query = nullptr;
         {
@@ -239,6 +244,9 @@ namespace
         if (!query)
             return ERROR_DEVICE_NOT_CONNECTED;
         const auto result = query(index, state);
+        // a controller plugged into an empty slot is noticed within a second
+        if (slot)
+            empty_slot_until[index] = result == ERROR_DEVICE_NOT_CONNECTED ? GetTickCount64() + 1000 : 0;
         if (active && console_open && result == ERROR_SUCCESS && state)
             std::memset(&state->Gamepad, 0, sizeof(state->Gamepad));
         return result;

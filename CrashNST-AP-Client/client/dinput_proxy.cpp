@@ -23,11 +23,48 @@ namespace
     FARPROC functions[6]{};
     std::uintptr_t game_base = 0, game_end = 0;
     DirectInputEnumeration device_enumeration;
+    SRWLOCK log_lock = SRWLOCK_INIT;
+    bool log_started = false;
+
+    void write_log(const char *text)
+    {
+        OutputDebugStringA(text);
+        AcquireSRWLockExclusive(&log_lock);
+        static wchar_t module[32768]{};
+        const auto count = GetModuleFileNameW(self, module, std::size(module));
+        if (count && count < std::size(module))
+        {
+            const auto path = std::filesystem::path(module).parent_path() / L"CrashNSTAP" / L"loader.log";
+            // the first line of a launch replaces the previous launch's log
+            const auto file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                          log_started ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file != INVALID_HANDLE_VALUE)
+            {
+                DWORD done = 0;
+                SetFilePointerEx(file, LARGE_INTEGER{}, nullptr, FILE_END);
+                WriteFile(file, text, static_cast<DWORD>(std::strlen(text)), &done, nullptr);
+                CloseHandle(file);
+                log_started = true;
+            }
+        }
+        ReleaseSRWLockExclusive(&log_lock);
+    }
 
     HRESULT STDMETHODCALLTYPE scan_devices(IDirectInput8A *input, DWORD type, LPDIENUMDEVICESCALLBACKA callback,
                                             void *context, DWORD flags)
     {
-        return input->EnumDevices(type, callback, context, flags);
+        // every real scan opens all HID devices, so log each one to match against audio problems
+        static volatile LONG scans = 0;
+        SYSTEMTIME time{};
+        GetLocalTime(&time);
+        const auto start = GetTickCount64();
+        const auto result = input->EnumDevices(type, callback, context, flags);
+        char line[160]{};
+        std::snprintf(line, sizeof(line), "%02u:%02u:%02u DirectInput controller scan %ld took %llu ms\r\n", time.wHour,
+                      time.wMinute, time.wSecond, static_cast<long>(InterlockedIncrement(&scans)),
+                      static_cast<unsigned long long>(GetTickCount64() - start));
+        write_log(line);
+        return result;
     }
 
     HRESULT STDMETHODCALLTYPE enum_devices(IDirectInput8A *input, DWORD type, LPDIENUMDEVICESCALLBACKA callback,
@@ -54,8 +91,9 @@ namespace
                 GetProcAddress(config_manager, "CM_Register_Notification"));
             CM_NOTIFY_FILTER filter{};
             filter.cbSize = sizeof(filter);
-            filter.Flags = CM_NOTIFY_FILTER_FLAG_ALL_INTERFACE_CLASSES;
             filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
+            // GUID_DEVINTERFACE_HID: DirectInput game controllers are HID, audio and other interfaces are ignored
+            filter.u.DeviceInterface.ClassGuid = {0x4d1e55b2, 0xf16f, 0x11cf, {0x88, 0xcb, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30}};
             HCMNOTIFICATION notification = nullptr;
             // keep the notification alive with the pinned proxy for the duration of the game
             if (subscribe && subscribe(&filter, nullptr, input_changed, &notification) == CR_SUCCESS)
@@ -75,8 +113,8 @@ namespace
             const bool ready = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                 reinterpret_cast<const wchar_t *>(&enum_devices), &pinned) && watch_input_changes() &&
                 redirect_controller_poll(reinterpret_cast<void *>(game_base + nst_controller_poll_rva), enum_devices);
-            OutputDebugStringA(ready ? "Crash NST AP: controller enumeration cache active.\n"
-                                     : "Crash NST AP: controller enumeration uses native polling.\n");
+            write_log(ready ? "Controller enumeration cache active.\r\n"
+                            : "Controller enumeration cache unavailable. The game polls DirectInput natively.\r\n");
             return ready;
         }();
         if (installed)
@@ -249,14 +287,7 @@ namespace
             std::snprintf(message, sizeof(message), "Crash NST AP proxy: status=0x%lx, Windows error=%lu\r\n%s\r\n",
                           static_cast<unsigned long>(InterlockedCompareExchange(&status, 0, 0) | 4), static_cast<unsigned long>(error),
                           (InterlockedCompareExchange(&status, 0, 0) & 2) ? "AP DLL loaded. Standalone networking and cloud-save startup initialized." : "AP payload unavailable. DirectInput forwarding remains independent.");
-            OutputDebugStringA(message);
-            const auto file = CreateFileW((folder / L"loader.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (file != INVALID_HANDLE_VALUE)
-            {
-                DWORD done = 0;
-                WriteFile(file, message, static_cast<DWORD>(std::strlen(message)), &done, nullptr);
-                CloseHandle(file);
-            }
+            write_log(message);
             InterlockedOr(&status, 4);
             if (error && save_gate)
                 SetEvent(save_gate);
