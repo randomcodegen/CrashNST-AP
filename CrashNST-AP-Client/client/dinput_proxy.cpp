@@ -147,6 +147,17 @@ namespace
         }
         return original_environment ? original_environment(name) : nullptr;
     }
+    // NST opens saves through narrow ANSI paths, so the path must survive the process code page exactly
+    bool narrow_path(const wchar_t *path, char (&converted)[250])
+    {
+        const auto code_page = GetACP();
+        BOOL substituted = FALSE;
+        // UTF-8 rejects the best-fit flag and the substitution output
+        const auto count = code_page == CP_UTF8
+            ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, converted, sizeof(converted), nullptr, nullptr)
+            : WideCharToMultiByte(code_page, WC_NO_BEST_FIT_CHARS, path, -1, converted, sizeof(converted), nullptr, &substituted);
+        return count > 0 && !substituted && converted[0];
+    }
     BOOL WINAPI bind_save_root(const wchar_t *path)
     {
         if (!path || !save_gate || !environment_slot)
@@ -155,14 +166,18 @@ namespace
         const auto size = GetFullPathNameW(path, std::size(absolute), absolute, nullptr);
         if (!size || size >= std::size(absolute) || CompareStringOrdinal(path, -1, absolute, -1, TRUE) != CSTR_EQUAL)
             return FALSE;
-        BOOL substituted = FALSE;
         char converted[250]{};
-        const auto count = WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, path, -1, converted, sizeof(converted), nullptr, &substituted);
-        if (!count || substituted || converted[0] == 0)
-            return FALSE;
+        if (!narrow_path(path, converted))
+        {
+            // a user name outside the code page still has an 8.3 short path when the volume generates them
+            wchar_t short_path[250]{};
+            const auto length = GetShortPathNameW(path, short_path, std::size(short_path));
+            if (!length || length >= std::size(short_path) || !narrow_path(short_path, converted))
+                return FALSE;
+        }
         if (InterlockedCompareExchange(&save_bound, 0, 0))
             return !std::strcmp(save_root, converted);
-        std::memcpy(save_root, converted, count);
+        std::memcpy(save_root, converted, std::strlen(converted) + 1);
         InterlockedExchange(&save_bound, 1);
         return SetEvent(save_gate);
     }

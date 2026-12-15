@@ -557,6 +557,8 @@ namespace
         bind(secret_locked, refused);
         bind(wrong_path, refused);
         bind(wrong_hub, refused);
+        // mov [state+4008], slot. inc dword [state+4000]. lets the client log each refusal
+        emit({0x49, 0x89, 0x8c, 0x24, 0xa8, 0x0f, 0, 0, 0x41, 0xff, 0x84, 0x24, 0xa0, 0x0f, 0, 0});
         emit({0x49, 0x8b, 0x5c, 0x24, 8, 0x49, 0xc7, 0x44, 0x24, 8, 0, 0, 0, 0, 0x49, 0xc7, 0x44, 0x24, 16, 0, 0, 0, 0});
         if (setter)
         {
@@ -1333,6 +1335,15 @@ bool LevelRouting::bind_secret(const std::array<unsigned char, 48> &handle)
 }
 unsigned LevelRouting::start_count() const { return read<unsigned>(process_, state() + 136); }
 unsigned LevelRouting::secret_return_count() const { return read<unsigned>(process_, state() + 160); }
+unsigned LevelRouting::secret_refusal_count() const { return read<unsigned>(process_, state() + 4000); }
+
+std::string LevelRouting::refused_secret() const
+{
+    const auto slot = read<std::uintptr_t>(process_, state() + 4008), first = state() + 2816;
+    if (slot < first || (slot - first) % 32 || (slot - first) / 32 >= secret_stages.size())
+        return {};
+    return secret_stages[(slot - first) / 32].first;
+}
 
 std::string LevelRouting::last_entrance() const
 {

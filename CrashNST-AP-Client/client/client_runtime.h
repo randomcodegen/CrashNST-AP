@@ -131,7 +131,8 @@ class ClientRuntime
     std::string completion_error;
     unsigned last_deaths = 0, last_collectible_awards = 0;
     std::unique_ptr<LevelRouting> level_routing;
-    unsigned routing_start_count = 0, routing_secret_return_count = 0;
+    unsigned routing_start_count = 0, routing_secret_return_count = 0, routing_secret_refusal_count = 0;
+    bool secret_refusal_shown = false;
     std::string routing_error;
     std::string crate_error;
     std::set<std::int64_t> crate_checks;

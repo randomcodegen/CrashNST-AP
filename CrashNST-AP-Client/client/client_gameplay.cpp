@@ -4,6 +4,29 @@
 #include <algorithm>
 #include <iostream>
 using save_probe::level_key;
+
+namespace
+{
+    std::string secret_refusal_message(const SeedConfig &seed, const ClientTick &tick, const std::string &secret)
+    {
+        static const std::map<std::string, std::string> names{{"L226", "Crash 2 - Totally Bear"},
+                                                              {"L227", "Crash 2 - Totally Fly"},
+                                                              {"L331", "Crash 3 - Hot Coco"},
+                                                              {"L332", "Crash 3 - Eggipus Rex"}};
+        const auto name = names.find(secret);
+        if (name == names.end())
+            return "Secret-stage warp refused.";
+        const auto text = "Secret warp to " + name->second + " refused: ";
+        if (!seed.levels.count(secret))
+            return text + "the stage is not in this seed's level pool.";
+        if (seed.level_access_locks && !has_access(tick.items, secret))
+            return text + "missing " + name->second + " - Access.";
+        if (level_locked(seed, tick.items, secret, tick.cleared))
+            return text + "its source level's hub area, character or collectible lock is still closed.";
+        return text + "AP allows it, but the game loaded it from an unexpected zone.";
+    }
+}
+
 void ClientRuntime::update_routing(ClientTick &tick)
 {
     if (session.ready() && !session_failed)
@@ -31,6 +54,7 @@ void ClientRuntime::update_routing(ClientTick &tick)
             level_routing = std::make_unique<LevelRouting>(pid, tick.placements, prepare_character);
             routing_start_count = 0;
             routing_secret_return_count = 0;
+            routing_secret_refusal_count = 0;
             gem_refresh.reset();
             std::cout << "Campaign-start routing attached. Continue restores remembered hub entrances.\n";
             routing_error.clear();
@@ -76,6 +100,18 @@ void ClientRuntime::update_routing(ClientTick &tick)
             {
                 routing_secret_return_count = secret_returns;
                 std::cout << "CB2 secret-room return selected. Original entrance preserved.\n";
+            }
+            const auto refusals = level_routing->secret_refusal_count();
+            if (refusals != routing_secret_refusal_count)
+            {
+                routing_secret_refusal_count = refusals;
+                const auto message = secret_refusal_message(*seed, tick, level_routing->refused_secret());
+                // one console message until the player enters a level. repeats only go to the client log
+                if (secret_refusal_shown)
+                    std::cout << message << '\n';
+                else
+                    print_console(message);
+                secret_refusal_shown = true;
             }
             if (gem_cache.secret_handle && level_routing->bind_secret(*gem_cache.secret_handle))
             {
@@ -185,6 +221,24 @@ void ClientRuntime::update_zone(ClientTick &tick)
     {
         previous_zone = active_zone;
         ++zone_epoch;
+        if (!active_zone.key.empty() && !active_zone.hub)
+            secret_refusal_shown = false;
+        // names the entrance behind each load, so shuffled-level reports show what actually loaded
+        if (!active_zone.zone.empty())
+        {
+            std::string entrance;
+            try
+            {
+                entrance = level_routing ? level_routing->last_entrance() : "";
+            }
+            catch (const std::exception &e)
+            {
+                entrance = e.what();
+            }
+            std::cout << "Zone loaded: " << active_zone.zone
+                      << (active_zone.key.empty() ? "" : " (" + active_zone.key + ")")
+                      << ". Last entrance: " << (entrance.empty() ? "none" : entrance) << ".\n";
+        }
         rediscover_c2 = rediscover_c3 = true;
         next_gate_probe = next_c1_probe = next_c3_probe = std::chrono::steady_clock::now();
         next_c3_access_attach = next_c3_portal_attach = std::chrono::steady_clock::now();

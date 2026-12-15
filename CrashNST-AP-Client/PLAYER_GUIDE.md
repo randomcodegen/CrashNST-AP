@@ -99,7 +99,7 @@ This draws up to 20 regular levels from the trilogy into C1's overworld.
 
 Secret-route logic requires **Snow Go's red gem → Air Crash**, **Air Crash's box gem → Bear Down**, and **Road to Ruin's box gem → Diggin' It**.
 
-Totally Bear/Fly, Hot Coco and Eggipus Rex require their usual secret paths and the chosen access locks.  
+Totally Bear, Totally Fly, Hot Coco and Eggipus Rex are only reached through their source level's secret exit (Un-Bearable, Hangin' Out, Road Crash and Dino Might! respectively).  
 When a secret route is selected, its source levels are selected with it and count toward `level_count`. If a required source was removed from `level_pool`, that route is skipped instead of adding the source back.  
 The CB3 secret-room elevator opens automatically while AP is active, without relics or touching a level button first. Its level entrances still follow AP access locks.
 Hang 'em High and Future Frenzy's secret entrances keep their native destinations and use that level's Access item, even when its normal entrance is shuffled into another hub.

@@ -29,6 +29,8 @@ public:
     bool ready() const { return variable_ != 0; }
     unsigned start_count() const;
     unsigned secret_return_count() const;
+    unsigned secret_refusal_count() const;
+    std::string refused_secret() const;
     void secrets(const std::set<std::string> &allowed);
     std::string last_entrance() const;
     void resume_entrances(const std::map<char, std::string> &entrances);

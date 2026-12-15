@@ -187,6 +187,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI NST_Bootstrap(void *callback)
 {
     if (enabled)
         return 1;
+    std::unique_ptr<DebugLog> output;
     try
     {
         wchar_t local[32768]{};
@@ -195,7 +196,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI NST_Bootstrap(void *callback)
             throw std::runtime_error("LOCALAPPDATA is unavailable");
         state = std::filesystem::path(local) / L"CrashNSTAP" / L"state";
         std::filesystem::create_directories(state / L"logs");
-        auto output = std::make_unique<DebugLog>(state / L"logs" / ("client-" + std::to_string(GetCurrentProcessId()) + ".log"));
+        output = std::make_unique<DebugLog>(state / L"logs" / ("client-" + std::to_string(GetCurrentProcessId()) + ".log"));
         std::ostream startup_log(output.get());
         wchar_t host[32768]{};
         const auto host_count = GetModuleFileNameW(nullptr, host, std::size(host));
@@ -233,7 +234,11 @@ extern "C" __declspec(dllexport) DWORD WINAPI NST_Bootstrap(void *callback)
     }
     catch (const std::exception &e)
     {
-        std::cerr << "AP startup: " << e.what() << std::endl;
+        // before the streams are redirected, only the startup log file reaches the player's report
+        if (output)
+            std::ostream(output.get()) << "AP startup failed: " << e.what() << std::endl;
+        else
+            std::cerr << "AP startup failed: " << e.what() << std::endl;
         OutputDebugStringA(e.what());
         return 0;
     }
