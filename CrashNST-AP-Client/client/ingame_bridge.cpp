@@ -471,6 +471,13 @@ void BoxMarkers::hub_scale(unsigned percent)
     ++shared_->revision;
     unlock();
 }
+void BoxMarkers::skip_cutscenes(bool skip)
+{
+    lock();
+    shared_->skip_cutscenes = skip;
+    ++shared_->revision;
+    unlock();
+}
 void BoxMarkers::tint_opacity(float opacity)
 {
     if (!ingame::valid_tint_opacity(opacity))

@@ -48,6 +48,7 @@ public:
     void hub_distance(const std::array<unsigned, 3> &distances);
     void hub_scale(unsigned percent);
     void tint_opacity(float opacity);
+    void skip_cutscenes(bool skip);
     bool toggle(const std::string &target, const std::string &value);
     void stop(bool handover = false);
 

@@ -44,6 +44,7 @@ Useful local commands:
 /hubdistance_c3 85
 /hubscale 150
 /outoflogic on/off
+/skip_cutscenes on/off
 /deathlink_amnesty 5
 /disconnect
 /connect
@@ -51,6 +52,7 @@ Useful local commands:
 
 Markers normally show unchecked selected crates that are in logic: `/outoflogic on` also shows out-of-logic crates.   
 `/tint_opacity` shows the current tint strength: Set it from 0 (no tint) to 1 (full tint). The default is 0.75.    
+`/skip_cutscenes on` skips the floating-head scenes in the Crash 2 and Crash 3 hubs. Off by default.  
 `/deathlink_amnesty X` skips X local deaths before sending the next DeathLink.        
 `box_item_spoilers` in the yaml can color markers by item category.  
 Chat and `!` commands go to the AP server.

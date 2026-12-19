@@ -14,6 +14,27 @@
 namespace ingame
 {
     using namespace engine_memory;
+    // compiled graph layout: a test node's output list sits at a fixed offset from the graph meta
+    struct ClockGraph
+    {
+        const char *name;
+        Address meta, outputs;
+    };
+    // cb1 clocks test level completion, Crash 2 and 3 clocks test the crystal reward
+    constexpr ClockGraph clock_graphs[]{
+        {"Scripts.Graph.common_Collectible_TimeTrial_Start", 0x2790, 0x2e60},
+        {"Scripts.Graph.common_Collectible_TimeTrial_Start", 0x2790, 0x2f70},
+        {"Scripts.Graph.L333_FutureTense_Collectible_TimeTrial_Start", 0x170c, 0x14ec}};
+    Address clock_test_output(Address outputs)
+    {
+        for (const auto &graph : clock_graphs)
+        {
+            const auto meta = outputs - graph.outputs + graph.meta;
+            if (typed(meta, 0x1745d78) && string(value<Address>(meta + 16)) == graph.name)
+                return value<Address>(outputs + 32) ? value<Address>(value<Address>(outputs + 32)) : 0;
+        }
+        return 0;
+    }
     namespace
     {
         std::mutex collectible_mutex;
@@ -27,7 +48,28 @@ namespace ingame
         std::atomic<std::uint64_t> level_clear_updates{0};
         std::atomic_bool level_clear_call_verified{false};
         thread_local bool collectible_grant_active = false;
-        FunctionHook pending_hook, reward_hook, crystal_hook, relic_hook, relic_count_hook, collectible_query_hook, time_trial_hook;
+        FunctionHook pending_hook, reward_hook, crystal_hook, relic_hook, relic_count_hook, collectible_query_hook, time_trial_hook,
+            completion_hook;
+        // hasCurrentLevelPreviouslyBeenCompleted_VSC wrapper.
+        // its first 18 bytes are 5 whole non-relative instructions
+        constexpr Address completion_node = 0x271cc0;
+        constexpr std::array<unsigned char, 18> completion_prefix{0x48, 0x89, 0x5c, 0x24, 8, 0x57, 0x48, 0x83, 0xec,
+                                                                  0x30, 0x48, 0x8b, 0xf9, 0xc6, 0x44, 0x24, 0x20, 0};
+        void completion_callback(Address queue, Address context, Address outputs)
+        {
+            using Node = void (*)(Address, Address, Address);
+            if (const auto passed = clock_test_output(outputs))
+            {
+                // both branches lead to the passed output, so the game takes whatever the save row says
+                const Address forced_entries[2]{passed, passed};
+                std::array<unsigned char, 40> forced{};
+                const auto pointer = reinterpret_cast<Address>(forced_entries);
+                std::memcpy(forced.data() + 32, &pointer, sizeof(pointer));
+                reinterpret_cast<Node>(completion_hook.original)(queue, context, reinterpret_cast<Address>(forced.data()));
+                return;
+            }
+            reinterpret_cast<Node>(completion_hook.original)(queue, context, outputs);
+        }
         using TimeTrialResult = void (*)(int, Address, int *, int *, int *, unsigned char *, unsigned char *,
                                         unsigned char *, unsigned char *, int *);
         __declspec(noinline) void completed_time_trial(Address zone, int time)
@@ -262,7 +304,8 @@ namespace ingame
             collectible_earned.clear();
         }
         for (auto hook :
-             {&pending_hook, &reward_hook, &crystal_hook, &relic_hook, &relic_count_hook, &collectible_query_hook, &time_trial_hook})
+             {&pending_hook, &reward_hook, &crystal_hook, &relic_hook, &relic_count_hook, &collectible_query_hook, &time_trial_hook,
+              &completion_hook})
             try
             {
                 hook->restore();
@@ -356,7 +399,8 @@ namespace ingame
         }
         if (!state.collectible_count)
         {
-            if (pending_hook.installed || reward_hook.installed || crystal_hook.installed || time_trial_hook.installed)
+            if (pending_hook.installed || reward_hook.installed || crystal_hook.installed || time_trial_hook.installed ||
+                completion_hook.installed)
                 restore_collectible_hooks();
             return;
         }
@@ -396,6 +440,12 @@ namespace ingame
         collectible_query_hook.attach(
             0x75baf0, {0x48, 0x89, 0x5c, 0x24, 8, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18},
             reinterpret_cast<Address>(has_rewarded_callback));
+        // a changed wrapper only loses forced clocks, never collectible checks
+        if (!completion_hook.installed && code_matches(completion_node, completion_prefix))
+            completion_hook.attach(completion_node,
+                                   {0x48, 0x89, 0x5c, 0x24, 8, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8b, 0xf9, 0xc6, 0x44,
+                                    0x24, 0x20, 0},
+                                   reinterpret_cast<Address>(completion_callback));
         // award only into the active campaign
         if (zone.size() < 7 || zone.rfind("crash", 0) != 0 || zone[5] < '1' || zone[5] > '3' || !player())
             return;

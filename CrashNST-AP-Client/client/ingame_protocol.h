@@ -31,7 +31,7 @@ namespace ingame
                 return i;
         return 5;
     }
-    constexpr unsigned protocol = 26, max_boxes = 8192, max_levels = 112;
+    constexpr unsigned protocol = 27, max_boxes = 8192, max_levels = 112;
     constexpr unsigned max_hub_distance = 100000;
     constexpr std::array<unsigned, 3> default_hub_distances{110, 600, 85};
     constexpr unsigned min_hub_scale = 50, default_hub_scale = 100, max_hub_scale = 200;
@@ -106,6 +106,7 @@ namespace ingame
         std::array<unsigned, 3> hub_label_distances = default_hub_distances;
         unsigned hub_label_scale = default_hub_scale;
         float tint_opacity = default_tint_opacity;
+        unsigned skip_cutscenes = 0;
         unsigned command_read = 0, command_write = 0;
         unsigned privacy = 1;
         char status[256]{}, binding[256]{}, error[256]{};

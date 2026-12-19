@@ -117,7 +117,7 @@ class ClientRuntime
     std::unique_ptr<BoxMarkers> box_markers;
     const std::filesystem::path display_file = standalone::state_directory() / "display.json";
     unsigned box_marker_mode = ingame::MarkersTint;
-    bool out_of_logic_markers = false, privacy = true;
+    bool out_of_logic_markers = false, privacy = true, skip_cutscenes = false;
     unsigned deathlink_amnesty = 0, deathlink_skipped = 0;
     std::array<unsigned, 3> hub_label_distances = ingame::default_hub_distances;
     unsigned hub_label_scale = ingame::default_hub_scale;

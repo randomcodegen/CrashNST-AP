@@ -197,6 +197,12 @@ namespace ingame
 
         void hub_gate_query(Address context, Address args, Address outputs)
         {
+            // cb 2 and 3 time trial clocks test the crystal reward through this node
+            if (const auto passed = clock_test_output(outputs))
+            {
+                reinterpret_cast<void (*)(Address, Address)>(base() + 0xcb6db0)(context, passed);
+                return;
+            }
             const auto instance = value<Address>(context);
             const auto meta = value<Address>(instance + 56);
             const auto inputs = value<Address>(args + 16);
@@ -252,7 +258,60 @@ namespace ingame
             }
             reinterpret_cast<void (*)(Address, Address, Address)>(hub_gate_query_hook.original)(context, args, outputs);
         }
-
+        FunctionHook button_contact_hook;
+        // isStateActive_VSC: first 15 bytes are 4 whole non-relative instructions
+        constexpr std::array<unsigned char, 15> button_contact_prefix{0x48, 0x89, 0x5c, 0x24, 8, 0x48, 0x89, 0x74,
+                                                                      0x24, 0x18, 0x57, 0x48, 0x83, 0xec, 0x30};
+        // buttons the client last reported open. the report is cleared while a hub reloads
+        std::atomic<std::uint64_t> c3_open_buttons{0};
+        std::atomic_bool c3_open_known{false};
+        // a hub reload restores vanilla button triggers before the client relocks them
+        // and a return spawn can stand in a locked button's trigger.
+        // that button's contact script needs to be skipped
+        void button_contact(Address context, Address args, Address outputs)
+        {
+            const auto meta = args - 0x10 - 49676 + 42340; // contact check node of the portal-button graph
+            const auto instance = value<Address>(context);
+            if (c3_open_known && typed(meta, 0x1745d78) && value<Address>(instance + 56) == meta &&
+                string(value<Address>(meta + 16)) == "Scripts.Graph.common_C3_Hub_Portal_Button")
+            {
+                const auto index = c3_button_index(string(value<Address>(value<Address>(instance + 24) + 128)));
+                if (index >= 0 && !((c3_open_buttons.load() >> index) & 1))
+                    return;
+            }
+            reinterpret_cast<void (*)(Address, Address, Address)>(button_contact_hook.original)(context, args, outputs);
+        }
+        FunctionHook played_check_hook;
+        // checkPersistentBool_VSC: first 14 bytes are 4 whole non-relative instructions
+        constexpr std::array<unsigned char, 14> played_check_prefix{0x48, 0x89, 0x5c, 0x24, 8, 0x57, 0x48, 0x83, 0xec,
+                                                                    0x30, 0x48, 0x8b, 0x42, 0x10};
+        struct PlayedCheck
+        {
+            const char *name;
+            Address meta, outputs;
+        };
+        // hub talking-head players test a per-scene "already played" flag
+        constexpr PlayedCheck talking_head_checks[]{
+            {"Scripts.Graph.C2_HubTalkingHeadsCutscenePlayer", 0x1ab54, 0x1cca4},
+            {"Scripts.Graph.C2_HubTalkingHeadsCutscenePlayer", 0x1ab54, 0x2454c},
+            {"Scripts.Graph.C3_HubTalkingHeadsCutscenePlayer", 0xd280, 0x11818},
+            {"Scripts.Graph.C3_HubTalkingHeadsCutscenePlayer", 0xd280, 0x12038}};
+        void played_check(Address context, Address args, Address outputs)
+        {
+            for (const auto &check : talking_head_checks)
+            {
+                const auto meta = outputs - check.outputs + check.meta;
+                if (typed(meta, 0x1745d78) && string(value<Address>(meta + 16)) == check.name)
+                {
+                    // take the game's own replay path, which ends the scene before it starts
+                    const auto entries = value<Address>(outputs + 32);
+                    if (const auto played = entries ? value<Address>(entries) : 0)
+                        reinterpret_cast<void (*)(Address, Address)>(base() + 0xcb6db0)(context, played);
+                    return;
+                }
+            }
+            reinterpret_cast<void (*)(Address, Address, Address)>(played_check_hook.original)(context, args, outputs);
+        }
         unsigned hub_islands()
         {
             const auto mask = hub_areas.load(std::memory_order_relaxed);
@@ -1838,6 +1897,8 @@ namespace ingame
         gem_menu.store(mask, std::memory_order_relaxed);
         c1_gem_count.store(ready ? crash1_count : -1, std::memory_order_relaxed);
     }
+    // startup can run before the executable finishes unpacking.
+    // code checks here throw FunctionHookNotReady to retry
     void configure_hub_access(const std::array<unsigned, 3> &areas)
     {
         if ((areas[0] & ~7u) || (areas[1] & ~31u) || (areas[2] & ~31u))
@@ -1858,19 +1919,19 @@ namespace ingame
              !code_matches(0xca0930, std::array<unsigned char, 24>{0x4c, 0x8b, 0xca, 0x48, 0x85, 0xd2, 0x74, 0x10, 0x48, 0x8b, 0x02, 0x48, 0x8b, 0xd1, 0x49, 0x8b, 0xc9, 0x48, 0xff, 0xa0, 0x30, 0x01, 0, 0}) ||
              !code_matches(0xc9d5b0, std::array<unsigned char, 24>{0x4c, 0x8b, 0xca, 0x48, 0x85, 0xd2, 0x74, 0x10, 0x48, 0x8b, 0x02, 0x48, 0x8b, 0xd1, 0x49, 0x8b, 0xc9, 0x48, 0xff, 0xa0, 0x30, 0x01, 0, 0}) ||
              !code_matches(0xdf0e10, std::array<unsigned char, 10>{0x48, 0x85, 0xc9, 0x0f, 0x85, 0x87, 0xcf, 0xfe, 0xff, 0xc3})))
-            throw std::runtime_error("Hub graph dispatcher differs from the verified build");
+            throw FunctionHookNotReady("Hub graph dispatcher differs from the verified build");
         hub_gate_query_hook.attach(0x831da0, {0x48, 0x89, 0x5c, 0x24, 8, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
                                             0x48, 0x83, 0xec, 0x20}, reinterpret_cast<Address>(hub_gate_query));
         if (!gem_count_hook.installed &&
             !code_matches(0xcb7df0, std::array<unsigned char, 20>{0x48, 0x8b, 0xc2, 0x48, 0x85, 0xd2, 0x74, 0x0b,
                                                                0x48, 0x8b, 0xd1, 0x48, 0x8b, 0xc8, 0xe9, 0x9d, 1, 0, 0, 0xc3}))
-            throw std::runtime_error("Gem count setter differs from the verified build");
+            throw FunctionHookNotReady("Gem count setter differs from the verified build");
         gem_count_hook.attach(0x8304a0, {0x48, 0x89, 0x5c, 0x24, 8, 0x57, 0x48, 0x83, 0xec, 0x20,
                                        0x48, 0x8b, 0xda, 0x48, 0x8b, 0xf9}, reinterpret_cast<Address>(gem_count_query));
         if (!c2_secret_entry_hook.installed &&
             !code_matches(0xcb3a60, std::array<unsigned char, 13>{0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x49, 0x10,
                                                                0x48, 0x85, 0xc9, 0x74, 0x2c}))
-            throw std::runtime_error("C2 portal gate-open method differs from the verified build");
+            throw FunctionHookNotReady("C2 portal gate-open method differs from the verified build");
         c2_secret_entry_hook.attach(0xcabcc0, {0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
                                               0x48, 0x83, 0xec, 0x20}, reinterpret_cast<Address>(c2_secret_entry_gate));
     }
@@ -1880,13 +1941,13 @@ namespace ingame
         {
             // installed at the startup save gate, before the first player runs its graph's OnStart
             if (!code_matches(0xcb6db0, std::array<unsigned char, 10>{0x48, 0x85, 0xd2, 0x74, 0x36, 0x48, 0x89, 0x5c, 0x24, 0x08}))
-                throw std::runtime_error("Movement graph dispatcher differs from the verified build");
+                throw FunctionHookNotReady("Movement graph dispatcher differs from the verified build");
             if (!code_matches(0x47cfa0, std::array<unsigned char, 15>{0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x20}))
-                throw std::runtime_error("Movement attack event lookup differs from the verified build");
+                throw FunctionHookNotReady("Movement attack event lookup differs from the verified build");
             if (!movement_input_code)
             {
                 if (!code_matches(0x4c06ee, std::array<unsigned char, 4>{0x0f, 0x92, 0xc0, 0xc3}))
-                    throw std::runtime_error("Movement input getter differs from the verified build");
+                    throw FunctionHookNotReady("Movement input getter differs from the verified build");
                 const auto code = movement_input_stub(reinterpret_cast<Address>(&blocked_crouch_controller));
                 const auto memory = VirtualAlloc(nullptr, code.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
                 if (!memory)
@@ -1937,7 +1998,24 @@ namespace ingame
         const auto marker_world = value<Address>(base() + 0x1a64690);
         update_c2_secret_returns(hub_campaign(string(value<Address>(marker_world + 184))));
         update_c3_buttons(state, string(value<Address>(marker_world + 184)));
+        if (state.c3_buttons_ready)
+        {
+            c3_open_buttons = state.c3_buttons_active;
+            c3_open_known = true;
+        }
+        if (c3_open_known && hub_gate_query_hook.installed && !button_contact_hook.installed &&
+            code_matches(0x685470, button_contact_prefix))
+            button_contact_hook.attach(0x685470, {0x48, 0x89, 0x5c, 0x24, 8, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48,
+                                                  0x83, 0xec, 0x30},
+                                       reinterpret_cast<Address>(button_contact));
         update_collectibles(state, string(value<Address>(marker_world + 184)));
+        // the scene skip reuses the hub dispatcher verified before hub_gate_query attaches
+        if (state.skip_cutscenes && hub_gate_query_hook.installed && !played_check_hook.installed &&
+            code_matches(0x7b9b80, played_check_prefix))
+            played_check_hook.attach(0x7b9b80, {0x48, 0x89, 0x5c, 0x24, 8, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8b, 0x42, 0x10},
+                                     reinterpret_cast<Address>(played_check));
+        else if (!state.skip_cutscenes && played_check_hook.installed)
+            played_check_hook.restore();
         update_tints(state, string(value<Address>(marker_world + 184)));
         const auto actor = player();
         vanilla_movement = state.vanilla_controls != 0;
@@ -2024,6 +2102,9 @@ namespace ingame
         blocked_crouch_controller = actor && typed(controller, 0x1589128) && scene_campaign() == 1 ? controller : 0;
         death_handle = 0;
         death_hook.restore();
+        played_check_hook.restore();
+        button_contact_hook.restore();
+        c3_open_known = false;
         observed_deaths = 0;
         last_actor = 0;
         remote_death = false;

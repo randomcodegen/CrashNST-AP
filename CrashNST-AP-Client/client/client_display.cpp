@@ -82,6 +82,7 @@ void ClientRuntime::update_bridge(AP_ConnectionStatus status)
             box_markers->hub_distance(hub_label_distances);
             box_markers->hub_scale(hub_label_scale);
             box_markers->tint_opacity(tint_opacity);
+            box_markers->skip_cutscenes(skip_cutscenes);
             names_loaded = false;
             gem_refresh.reset();
             for (const auto &line : feed_history)

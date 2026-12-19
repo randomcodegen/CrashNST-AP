@@ -70,7 +70,7 @@ void ClientRuntime::initialize_ap()
     deferred_receipt_bytes = 0;
     startup_connection.retry(server);
     AP_Init(server.c_str(), "Crash Bandicoot N. Sane Trilogy", slot.c_str(), connection_password.c_str());
-    AP_NetworkVersion client_version{1, 1, 0};
+    AP_NetworkVersion client_version{1, 1, 1};
     AP_SetClientVersion(&client_version);
     AP_EnableQueueItemRecvMsgs(false);
     AP_SetDeathLinkSupported(true);
@@ -194,6 +194,12 @@ int ClientRuntime::initialize()
                     throw std::runtime_error("Invalid tint opacity");
                 tint_opacity = config["tint_opacity"].asFloat();
             }
+            if (config.isMember("skip_cutscenes"))
+            {
+                if (!config["skip_cutscenes"].isBool())
+                    throw std::runtime_error("Invalid cutscene skip setting");
+                skip_cutscenes = config["skip_cutscenes"].asBool();
+            }
             if (config.isMember("hub_label_scale"))
             {
                 if (!config["hub_label_scale"].isUInt() || !ingame::valid_hub_scale(config["hub_label_scale"].asUInt()))
@@ -231,7 +237,7 @@ void ClientRuntime::handle_commands()
                     "/connect | /disconnect | /status [server] | /privacy on/off | /quit\n"
                     "/markers on/off/toggle | /boxmarkers bounds/tint/off | /outoflogic on/off | /hubdistance 0..100000 | "
                     "/hubdistance_c1 /hubdistance_c2 /hubdistance_c3 0..100000 | /hubscale 50..200 | /tint_opacity 0..1 | "
-                    "/crashsanity on/off/toggle | /deathlink_amnesty 0..1000\n"
+                    "/crashsanity on/off/toggle | /skip_cutscenes on/off | /deathlink_amnesty 0..1000\n"
                     "Chat and !commands go to the AP server. Tab completes commands and "
                     "!hint / !hint_location names.\nF1: console | F2: entrances | F7: markers/HUD | F10: vanilla controls");
             else if (command == "/server")
@@ -351,6 +357,24 @@ void ClientRuntime::handle_commands()
                 }
                 print_console(std::string("Console privacy is ") + (privacy ? "on" : "off") +
                               ". Use /status server to view the address.");
+            }
+            else if (command == "/skip_cutscenes")
+            {
+                if (!argument.empty())
+                {
+                    if (argument != "on" && argument != "off")
+                        throw std::invalid_argument("Use /skip_cutscenes on or off");
+                    auto config = std::filesystem::exists(display_file) ? read_state_json(display_file)
+                                                                        : Json::Value(Json::objectValue);
+                    config["skip_cutscenes"] = argument == "on";
+                    std::filesystem::create_directories(display_file.parent_path());
+                    write_state_json(display_file, config);
+                    skip_cutscenes = argument == "on";
+                    if (box_markers)
+                        box_markers->skip_cutscenes(skip_cutscenes);
+                }
+                print_console(std::string("Hub floating heads: ") + (skip_cutscenes ? "skipped" : "shown") +
+                              ". Use /skip_cutscenes on or off.");
             }
             else if (command == "/deathlink_amnesty")
             {
